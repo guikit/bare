@@ -1,0 +1,443 @@
+#include "guikit/actions/button.hpp"
+#include "guikit/bare.hpp"
+#include "guikit/context.hpp"
+#include "guikit/display/heading.hpp"
+#include "guikit/layout/column.hpp"
+#include "guikit/sw.hpp"
+#include "keel/array.h"
+#include "keel/io.h"
+
+namespace {
+
+keel::i32 g_failures = 0;
+
+void Check(bool cond, keel::StringRef msg) noexcept {
+    if (!cond) {
+        keel::eprintln("[FAIL] {}", msg);
+        ++g_failures;
+    }
+}
+
+template <typename A, typename B>
+void CheckEq(const A& a, const B& b, keel::StringRef msg) noexcept {
+    if (!(a == b)) {
+        keel::eprintln("[FAIL] {}", msg);
+        ++g_failures;
+    }
+}
+
+[[nodiscard]] keel::bare::FramebufferInfo MakeBgraFb(keel::u32 w, keel::u32 h) noexcept {
+    keel::bare::FramebufferInfo fb{};
+    fb.width = w;
+    fb.height = h;
+    fb.pitch_bytes = w * 4u;
+    fb.format = keel::bare::PixelFormat::Bgra8888;
+    fb.phys_base = 0x10000000ULL;
+    return fb;
+}
+
+[[nodiscard]] keel::bare::FramebufferInfo MakeRgbaFb(keel::u32 w, keel::u32 h) noexcept {
+    keel::bare::FramebufferInfo fb = MakeBgraFb(w, h);
+    fb.format = keel::bare::PixelFormat::Rgba8888;
+    return fb;
+}
+
+[[nodiscard]] keel::bare::FramebufferInfo MakeBitMaskFb(keel::u32 w, keel::u32 h) noexcept {
+    keel::bare::FramebufferInfo fb = MakeBgraFb(w, h);
+    fb.configure_bitmasks(0x00FF0000u, 0x0000FF00u, 0x000000FFu, 0xFF000000u);
+    return fb;
+}
+
+void TestWcPresenterPixelFormats() {
+    constexpr keel::u32 kW = 32u;
+    constexpr keel::u32 kH = 16u;
+    const keel::u32 srcPx = 0xFFAABBCCu; // ABGR8888_Premul: R=0xCC, G=0xBB, B=0xAA, A=0xFF
+
+    keel::Array<keel::u32> src;
+    src.resize(keel::as<keel::usize>(kW) * kH, srcPx);
+    keel::Array<keel::u8> vram;
+    vram.resize(keel::as<keel::usize>(kW) * kH * 4u, 0u);
+
+    guikit::bare::BareWcPresenter presenter;
+
+    // 1. Bgra8888: R<->B swapped, opaque alpha
+    presenter.Attach(MakeBgraFb(kW, kH), keel::MutByteRef(vram.data(), vram.size()));
+    presenter.UpdateCursor(0, 0, guikit::CursorType::Hidden, false);
+    presenter.Present(src.data(), kW, kH, kW, {}, true);
+    const auto* outBgra = reinterpret_cast<const keel::u32*>(vram.data());
+    CheckEq(outBgra[0], 0xFFCCBBAAu, "Bgra8888 pixel 0 swizzle");
+    CheckEq(outBgra[keel::as<keel::usize>(kW) * kH - 1u], 0xFFCCBBAAu, "Bgra8888 last pixel swizzle");
+    CheckEq(presenter.PresentCount(), keel::u64{1u}, "PresentCount == 1");
+    CheckEq(presenter.PixelsFlushed(), keel::as<keel::u64>(kW) * kH, "PixelsFlushed == w*h");
+
+    // 2. Rgba8888: direct passthrough with alpha forced to 0xFF
+    keel::mem_set(vram.data(), 0, vram.size());
+    presenter.Attach(MakeRgbaFb(kW, kH), keel::MutByteRef(vram.data(), vram.size()));
+    presenter.UpdateCursor(0, 0, guikit::CursorType::Hidden, false);
+    presenter.Present(src.data(), kW, kH, kW, {}, true);
+    const auto* outRgba = reinterpret_cast<const keel::u32*>(vram.data());
+    CheckEq(outRgba[0], 0xFFAABBCCu, "Rgba8888 passthrough");
+
+    // 3. BitMask: 0x00FF0000 R, 0x0000FF00 G, 0x000000FF B
+    keel::mem_set(vram.data(), 0, vram.size());
+    const auto maskFb = MakeBitMaskFb(kW, kH);
+    presenter.Attach(maskFb, keel::MutByteRef(vram.data(), vram.size()));
+    presenter.UpdateCursor(0, 0, guikit::CursorType::Hidden, false);
+    presenter.Present(src.data(), kW, kH, kW, {}, true);
+    const auto* outMask = reinterpret_cast<const keel::u32*>(vram.data());
+    CheckEq(outMask[0], maskFb.encode_rgb(0xCCu, 0xBBu, 0xAAu, 0xFFu), "BitMask encode");
+
+    // 4. Odd non-4-aligned width (37px) verifying all 4 SIMD lanes + scalar tail pixel-for-pixel
+    constexpr keel::u32 kOddW = 37u;
+    constexpr keel::u32 kOddH = 5u;
+    keel::Array<keel::u32> oddSrc;
+    oddSrc.resize(keel::as<keel::usize>(kOddW) * kOddH, 0u);
+    for (keel::usize i = 0u; i < oddSrc.size(); ++i) {
+        const keel::u32 r = keel::as<keel::u32>((i * 7u + 3u) & 0xFFu);
+        const keel::u32 g = keel::as<keel::u32>((i * 13u + 5u) & 0xFFu);
+        const keel::u32 b = keel::as<keel::u32>((i * 29u + 11u) & 0xFFu);
+        oddSrc[i] = 0xAA000000u | (b << 16u) | (g << 8u) | r;
+    }
+    keel::Array<keel::u8> oddVram;
+    oddVram.resize(keel::as<keel::usize>(kOddW) * kOddH * 4u, 0u);
+    presenter.Attach(MakeBgraFb(kOddW, kOddH), keel::MutByteRef(oddVram.data(), oddVram.size()));
+    presenter.UpdateCursor(0, 0, guikit::CursorType::Hidden, false);
+    presenter.Present(oddSrc.data(), kOddW, kOddH, kOddW, {}, true);
+    const auto* oddOut = reinterpret_cast<const keel::u32*>(oddVram.data());
+    bool oddOk = true;
+    for (keel::u32 y = 0u; y < kOddH; ++y) {
+        for (keel::u32 x = 0u; x < (kOddW & ~1u); ++x) {
+            const keel::usize idx = keel::as<keel::usize>(y) * kOddW + x;
+            const keel::u32 px = oddSrc[idx];
+            const keel::u32 expect = 0xFF000000u | ((px & 0xFFu) << 16u) | (px & 0x0000FF00u) | ((px >> 16u) & 0xFFu);
+            if (oddOut[idx] != expect) {
+                oddOk = false;
+            }
+        }
+    }
+    Check(oddOk, "Bgra8888 odd-width SIMD + scalar tail swizzle exact");
+}
+
+void TestWcPresenterDirtyRectAndCursorOverlay() {
+    constexpr keel::u32 kW = 128u;
+    constexpr keel::u32 kH = 96u;
+    const keel::u32 baseSrc = 0xFF102030u; // R=0x30, G=0x20, B=0x10 -> BGRA 0xFF302010
+    const keel::u32 baseBg = 0xFF302010u;
+    const keel::u32 patchSrc = 0xFF0080FFu; // R=0xFF, G=0x80, B=0x00 -> BGRA 0xFFFF8000
+    const keel::u32 patchBg = 0xFFFF8000u;
+
+    keel::Array<keel::u32> src;
+    src.resize(keel::as<keel::usize>(kW) * kH, baseSrc);
+    keel::Array<keel::u8> vram;
+    vram.resize(keel::as<keel::usize>(kW) * kH * 4u, 0u);
+    auto* vram32 = reinterpret_cast<keel::u32*>(vram.data());
+
+    guikit::bare::BareWcPresenter presenter;
+    presenter.Attach(MakeBgraFb(kW, kH), keel::MutByteRef(vram.data(), vram.size()));
+    presenter.UpdateCursor(80, 50, guikit::CursorType::Hidden, false);
+    presenter.Present(src.data(), kW, kH, kW, {}, true);
+
+    // Mutate entire RAM backbuffer, but flush only a small dirty rect [10..20) x [12..22)
+    for (keel::usize i = 0u; i < src.size(); ++i) {
+        src[i] = patchSrc;
+    }
+    const guikit::Rect dirty[1] = {guikit::Rect{10.0f, 12.0f, 10.0f, 10.0f}};
+    presenter.Present(src.data(), kW, kH, kW, keel::ArrayRef<guikit::Rect>(dirty, 1u), false);
+
+    CheckEq(vram32[keel::as<keel::usize>(15u) * kW + 15u], patchBg, "dirty rect interior updated");
+    CheckEq(vram32[keel::as<keel::usize>(5u) * kW + 5u], baseBg, "outside dirty rect (5,5) untouched");
+    CheckEq(vram32[keel::as<keel::usize>(40u) * kW + 40u], baseBg, "outside dirty rect (40,40) untouched");
+
+    // Restore uniform backbuffer and test non-destructive zero-frame cursor moves
+    for (keel::usize i = 0u; i < src.size(); ++i) {
+        src[i] = baseSrc;
+    }
+    presenter.Present(src.data(), kW, kH, kW, {}, true);
+    const keel::u64 flushBefore = presenter.CursorFlushCount();
+
+    presenter.UpdateCursor(20, 20, guikit::CursorType::Default, true);
+    Check(presenter.CursorFlushCount() > flushBefore, "cursor flush count incremented");
+
+    // Verify RAM backbuffer was NEVER touched by cursor rendering
+    bool ramClean = true;
+    for (keel::usize i = 0u; i < src.size(); ++i) {
+        if (src[i] != baseSrc) {
+            ramClean = false;
+            break;
+        }
+    }
+    Check(ramClean, "RAM backbuffer unmodified by cursor overlay");
+
+    // Verify cursor pixels appeared around (20, 20)
+    bool sawCursorPixelAtOld = false;
+    for (keel::u32 y = 20u; y < 40u; ++y) {
+        for (keel::u32 x = 20u; x < 34u; ++x) {
+            if (vram32[keel::as<keel::usize>(y) * kW + x] != baseBg) {
+                sawCursorPixelAtOld = true;
+            }
+        }
+    }
+    Check(sawCursorPixelAtOld, "cursor visible at (20,20)");
+
+    // Move cursor to (80, 50) WITHOUT calling Present(): old tile must be restored cleanly
+    presenter.UpdateCursor(80, 50, guikit::CursorType::Pointer, true);
+    bool oldRestored = true;
+    for (keel::u32 y = 20u; y < 40u; ++y) {
+        for (keel::u32 x = 20u; x < 34u; ++x) {
+            if (vram32[keel::as<keel::usize>(y) * kW + x] != baseBg) {
+                oldRestored = false;
+            }
+        }
+    }
+    Check(oldRestored, "old cursor tile restored without Present()");
+
+    bool sawCursorPixelAtNew = false;
+    for (keel::u32 y = 45u; y < 72u; ++y) {
+        for (keel::u32 x = 70u; x < 95u; ++x) {
+            if (vram32[keel::as<keel::usize>(y) * kW + x] != baseBg) {
+                sawCursorPixelAtNew = true;
+            }
+        }
+    }
+    Check(sawCursorPixelAtNew, "new cursor visible at (80,50)");
+
+    // Smart cursor dirty-rect skip: when a dirty rect fully covers the cursor,
+    // PixelsFlushed must equal ONLY the expanded dirty rect area (no redundant cursor tile flush).
+    const keel::u64 flushedBefore = presenter.PixelsFlushed();
+    const guikit::Rect coverDirty[1] = {guikit::Rect{60.0f, 30.0f, 50.0f, 50.0f}};
+    presenter.Present(src.data(), kW, kH, kW, keel::ArrayRef<guikit::Rect>(coverDirty, 1u), false);
+    const keel::u64 flushedDelta = presenter.PixelsFlushed() - flushedBefore;
+    // coverDirty expanded by +-2 -> [58..112) x [28..82) -> 54 * 54 = 2916 pixels
+    CheckEq(flushedDelta, keel::u64{54u * 54u}, "dirty rect covering cursor skips redundant cursor tile flush");
+}
+
+void TestInputTranslatorUsbHidEnRuAndRepeat() {
+    guikit::Context ui;
+    guikit::bare::BareInputTranslator tr;
+    tr.SetViewportSize(1280, 800);
+    CheckEq(tr.Layout(), guikit::bare::KeyboardLayout::EN, "initial layout EN");
+
+    // HID usage 0x09 (physical 'F') in EN -> "f"
+    keel::bare::UsbKeyEvent evF{};
+    evF.usage = 0x09u;
+    evF.pressed = true;
+    Check(tr.HandleUsbKeyEvent(evF, 100000000ULL, ui), "press F in EN");
+    evF.pressed = false;
+    Check(tr.HandleUsbKeyEvent(evF, 120000000ULL, ui), "release F in EN");
+
+    // Toggle EN -> RU via LeftAlt (0xE2, bit 0x04) + LeftShift (0xE1, bit 0x02)
+    keel::bare::UsbKeyEvent evAlt{};
+    evAlt.usage = 0xE2u;
+    evAlt.modifiers = 0x04u;
+    evAlt.pressed = true;
+    Check(tr.HandleUsbKeyEvent(evAlt, 200000000ULL, ui), "press LeftAlt");
+    Check(tr.Modifiers().alt, "alt modifier active");
+    CheckEq(tr.Layout(), guikit::bare::KeyboardLayout::EN, "still EN with only Alt");
+
+    keel::bare::UsbKeyEvent evShift{};
+    evShift.usage = 0xE1u;
+    evShift.modifiers = 0x06u;
+    evShift.pressed = true;
+    Check(tr.HandleUsbKeyEvent(evShift, 210000000ULL, ui), "press LeftShift");
+    Check(tr.Modifiers().shift, "shift modifier active");
+    CheckEq(tr.Layout(), guikit::bare::KeyboardLayout::RU, "toggled to RU");
+
+    // Release modifiers
+    evShift.pressed = false;
+    evShift.modifiers = 0x04u;
+    Check(tr.HandleUsbKeyEvent(evShift, 220000000ULL, ui), "release LeftShift");
+    evAlt.pressed = false;
+    evAlt.modifiers = 0x00u;
+    Check(tr.HandleUsbKeyEvent(evAlt, 230000000ULL, ui), "release LeftAlt");
+    Check(!tr.Modifiers().alt, "alt cleared");
+    Check(!tr.Modifiers().shift, "shift cleared");
+
+    // Press physical 'F' (0x09) in RU -> Cyrillic "а" (UTF-8 0xD0 0xB0)
+    evF.usage = 0x09u;
+    evF.modifiers = 0x00u;
+    evF.pressed = true;
+    Check(tr.HandleUsbKeyEvent(evF, 300000000ULL, ui), "press F in RU");
+
+    // Repeat should NOT fire before kRepeatDelayNs, SHOULD fire after
+    Check(!tr.TickRepeat(300000000ULL + guikit::bare::BareInputTranslator::kRepeatDelayNs - 1000ULL, ui), "no early repeat");
+    Check(tr.TickRepeat(300000000ULL + guikit::bare::BareInputTranslator::kRepeatDelayNs + 1000ULL, ui), "repeat fired");
+
+    // Release key stops repeat
+    evF.pressed = false;
+    Check(tr.HandleUsbKeyEvent(evF, 800000000ULL, ui), "release F in RU");
+    Check(!tr.TickRepeat(1500000000ULL, ui), "repeat stopped after release");
+
+    auto textItems = ui.ConsumePendingTextInput();
+    Check(textItems.size() >= 3u, "text items count >= 3");
+    if (textItems.size() >= 3u) {
+        CheckEq(textItems[0].as_ref(), keel::StringRef("f"), "EN text == 'f'");
+        CheckEq(textItems[1].as_ref(), keel::StringRef("\xD0\xB0"), "RU text == 'а'");
+        CheckEq(textItems[2].as_ref(), keel::StringRef("\xD0\xB0"), "RU repeat text == 'а'");
+    }
+}
+
+void TestInputTranslatorPointerAndPs2() {
+    guikit::Context ui;
+    guikit::bare::BareInputTranslator tr;
+    tr.SetViewportSize(1280, 800);
+
+    // Absolute usb-tablet top-right
+    keel::bare::UsbPointerEvent absEv{};
+    absEv.is_absolute = true;
+    absEv.abs_x = 32767u;
+    absEv.abs_y = 0u;
+    absEv.buttons = 0x01u;
+    absEv.wheel = 2;
+    Check(tr.HandleUsbPointerEvent(absEv, ui), "absolute pointer event");
+    CheckEq(tr.PointerX(), 1279, "abs pointer X == 1279");
+    CheckEq(tr.PointerY(), 0, "abs pointer Y == 0");
+    Check(tr.PointerMoved(), "PointerMoved latched");
+    Check(!tr.PointerMoved(), "PointerMoved cleared");
+
+    // Relative mouse move
+    keel::bare::UsbPointerEvent relEv{};
+    relEv.is_absolute = false;
+    relEv.dx = -79;
+    relEv.dy = 50;
+    relEv.buttons = 0x00u;
+    Check(tr.HandleUsbPointerEvent(relEv, ui), "relative pointer event");
+    CheckEq(tr.PointerX(), 1200, "rel pointer X == 1200");
+    CheckEq(tr.PointerY(), 50, "rel pointer Y == 50");
+
+    // PS/2 extended Up arrow (0xE0 0x48)
+    CheckEq(guikit::bare::BareInputTranslator::MapPs2ScancodeToKey(0x48u, true), guikit::Key::Up, "PS/2 extended Up");
+    keel::bare::Ps2KeyEvent ps2Ev{};
+    ps2Ev.scancode = 0x48u;
+    ps2Ev.extended = true;
+    ps2Ev.pressed = true;
+    Check(tr.HandlePs2KeyEvent(ps2Ev, 1000ULL, ui), "PS/2 press Up");
+    ps2Ev.pressed = false;
+    Check(tr.HandlePs2KeyEvent(ps2Ev, 2000ULL, ui), "PS/2 release Up");
+}
+
+void TestEndToEndSwCanvasAndWcPresenter() {
+    constexpr keel::u32 kW = 320u;
+    constexpr keel::u32 kH = 200u;
+
+    keel::Array<keel::u32> ramFb;
+    ramFb.resize(keel::as<keel::usize>(kW) * kH, 0u);
+    keel::Array<keel::u8> vram;
+    vram.resize(keel::as<keel::usize>(kW) * kH * 4u, 0u);
+
+    auto canvas = guikit::sw::CreateSwCanvas(true);
+    auto* cpuSurf = canvas->QueryCpuSurface();
+    Check(cpuSurf != nullptr, "SwCanvas exposes ICpuSurfaceCanvas");
+    if (!cpuSurf) return;
+    cpuSurf->SetTarget(ramFb.data(), kW, kH, kW);
+
+    guikit::Context ui;
+    ui.BeginFrame(guikit::Vec2{keel::as<keel::f32>(kW), keel::as<keel::f32>(kH)}, 1.0f, 1.0f);
+    {
+        auto col = guikit::Column(ui, {.padding = guikit::Padding{12.0f, 12.0f, 12.0f, 12.0f}});
+        guikit::Heading(ui, {.label = "Bare UI", .level = guikit::HeadingLevel::H2});
+        keel::discard(guikit::Button(ui, "Action", {.variant = guikit::UiVariant::Primary}));
+    }
+    ui.EndFrame(*canvas);
+
+    guikit::bare::BareWcPresenter presenter;
+    presenter.Attach(MakeBgraFb(kW, kH), keel::MutByteRef(vram.data(), vram.size()));
+    presenter.UpdateCursor(160, 100, guikit::CursorType::Default, true);
+    presenter.Present(ramFb.data(), kW, kH, kW, {}, true);
+
+    const auto* out32 = reinterpret_cast<const keel::u32*>(vram.data());
+    const keel::u32 firstPx = out32[0];
+    bool hasDistinctPixels = false;
+    for (keel::usize i = 1u; i < keel::as<keel::usize>(kW) * kH; ++i) {
+        if (out32[i] != firstPx) {
+            hasDistinctPixels = true;
+            break;
+        }
+    }
+    Check(hasDistinctPixels, "end-to-end SwCanvas + BareWcPresenter renders varied pixels");
+    CheckEq(presenter.PresentCount(), keel::u64{1u}, "end-to-end PresentCount == 1");
+}
+
+void TestWcPresenterFrontSurfaceIsolation() {
+    constexpr keel::u32 kW = 128u;
+    constexpr keel::u32 kH = 96u;
+    const keel::u32 baseSrc = 0xFF102030u; // ABGR -> R=0x30, G=0x20, B=0x10 -> BGRA 0xFF302010
+    const keel::u32 baseBg = 0xFF302010u;
+    const keel::u32 dirtyUncommitted = 0xFF00FF00u; // Bright green uncommitted frame clear/draw
+
+    keel::Array<keel::u32> src;
+    src.resize(keel::as<keel::usize>(kW) * kH, baseSrc);
+    keel::Array<keel::u8> vram;
+    vram.resize(keel::as<keel::usize>(kW) * kH * 4u, 0u);
+    auto* vram32 = reinterpret_cast<keel::u32*>(vram.data());
+
+    guikit::bare::BareWcPresenter presenter;
+    presenter.Attach(MakeBgraFb(kW, kH), keel::MutByteRef(vram.data(), vram.size()));
+    presenter.UpdateCursor(10, 10, guikit::CursorType::Default, true);
+    presenter.Present(src.data(), kW, kH, kW, {}, true);
+
+    // Simulate CPU#0 clearing/drawing into m_cpuFramebuffer mid-frame WITHOUT calling Present()
+    for (keel::usize i = 0u; i < src.size(); ++i) {
+        src[i] = dirtyUncommitted;
+    }
+
+    // Simulate CPU#1 moving the cursor and updating shape concurrently mid-frame
+    presenter.MoveCursor(30, 30);
+    presenter.MoveCursor(70, 50);
+    presenter.SetCursorShape(guikit::CursorType::Pointer, true);
+
+    // Restored old cursor tile at (30, 30) MUST still show baseBg with zero uncommitted green pixels
+    bool isolatedOk = true;
+    for (keel::u32 y = 26u; y < 52u; ++y) {
+        for (keel::u32 x = 26u; x < 48u; ++x) {
+            if (vram32[keel::as<keel::usize>(y) * kW + x] != baseBg) {
+                isolatedOk = false;
+            }
+        }
+    }
+    Check(isolatedOk, "m_frontSurface isolates cursor moves from uncommitted mid-frame writes");
+
+    // Confirm cursor remained at (70, 50) after SetCursorShape
+    CheckEq(presenter.CursorX(), 70, "SetCursorShape preserves cursor X");
+    CheckEq(presenter.CursorY(), 50, "SetCursorShape preserves cursor Y");
+    CheckEq(presenter.ActiveCursor(), guikit::CursorType::Pointer, "SetCursorShape updates shape");
+
+    // Verify no green leaked anywhere in VRAM
+    bool noGreenLeak = true;
+    for (keel::usize i = 0u; i < keel::as<keel::usize>(kW) * kH; ++i) {
+        if (vram32[i] == dirtyUncommitted) {
+            noGreenLeak = false;
+            break;
+        }
+    }
+    Check(noGreenLeak, "zero uncommitted pixels leaked into WC VRAM");
+
+    // Non-blocking MoveCursor updates desired position and stays coherent across Present().
+    presenter.MoveCursor(92, 44);
+    CheckEq(presenter.CursorX(), 92, "MoveCursor updates cursor X");
+    CheckEq(presenter.CursorY(), 44, "MoveCursor updates cursor Y");
+    presenter.Present(src.data(), kW, kH, kW, {}, true);
+    CheckEq(presenter.CursorX(), 92, "Cursor X preserved across Present()");
+    CheckEq(presenter.CursorY(), 44, "Cursor Y preserved across Present()");
+
+    // Verify signed negative/out-of-range coordinates round-trip and clamp cleanly in packed Atomic<u64>.
+    presenter.MoveCursor(-15, 500);
+    CheckEq(presenter.CursorX(), 0, "MoveCursor negative X clamped to 0");
+    CheckEq(presenter.CursorY(), 95, "MoveCursor oversized Y clamped to height - 1");
+}
+
+} // namespace
+
+int main() {
+    TestWcPresenterPixelFormats();
+    TestWcPresenterDirtyRectAndCursorOverlay();
+    TestInputTranslatorUsbHidEnRuAndRepeat();
+    TestInputTranslatorPointerAndPs2();
+    TestEndToEndSwCanvasAndWcPresenter();
+    TestWcPresenterFrontSurfaceIsolation();
+    if (g_failures == 0) {
+        keel::println("[PASS] test_bare_platform (6/6 tests)");
+        return 0;
+    }
+    keel::eprintln("[FAIL] test_bare_platform: {} failure(s)", g_failures);
+    return 1;
+}

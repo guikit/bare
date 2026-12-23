@@ -1,0 +1,3 @@
+[submodule "third_party/bare"]
+	path = third_party/bare
+	url = https://github.com/keelcpp/bare.git

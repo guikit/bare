@@ -1,0 +1,9 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(guikit REQUIRED)
+find_dependency(guikit_sw REQUIRED)
+find_dependency(keel_bare REQUIRED)
+
+include("${CMAKE_CURRENT_LIST_DIR}/guikitBareTargets.cmake")
+check_required_components(guikit_bare)

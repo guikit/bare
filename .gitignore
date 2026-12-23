@@ -1,0 +1,38 @@
+# Build artifacts
+build/
+build-*/
+build_*/
+dist/
+bin/
+lib/
+out/
+*.dir/
+compile_commands.json
+.clangd/
+*.img
+*.efi
+*.elf
+*.map
+*_esp/
+
+# Visual Studio / MSVC
+.vs/
+*.sln.docstates
+*.user
+*.suo
+x64/
+x86/
+Debug/
+Release/
+
+# CLion / JetBrains / VSCode
+.idea/
+.vscode/
+cmake-build-*/
+
+# Operating system files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~
