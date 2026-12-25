@@ -86,6 +86,7 @@ private:
     bool DrainQueuedEvents(Context& ui);
 
     keel::bare::SystemSession* m_session{nullptr};
+    Context* m_boundUi{nullptr};
     WindowHostCallbacks m_callbacks{};
     BareWcPresenter m_presenter{};
     BareInputTranslator m_input{};

@@ -424,7 +424,8 @@ void BareWcPresenter::Present(
     keel::u32 srcH,
     keel::u32 srcStride,
     keel::ArrayRef<Rect> dirtyRects,
-    bool fullRepaint
+    bool fullRepaint,
+    keel::f32 dirtyRectScale
 ) noexcept {
     keel::LockGuard<keel::Mutex> guard(m_lock);
     if (!IsAttachedLocked() || !srcAbgr || srcW == 0u || srcH == 0u || srcStride < srcW) return;
@@ -474,6 +475,7 @@ void BareWcPresenter::Present(
                    (outer.x0 <= inner.x0 && outer.y0 <= inner.y0 &&
                     outer.x1 >= inner.x1 && outer.y1 >= inner.y1);
         };
+        const keel::f32 scale = (dirtyRectScale > 0.01f) ? dirtyRectScale : 1.0f;
         const keel::i32 maxW = keel::as<keel::i32>(copyW);
         const keel::i32 maxH = keel::as<keel::i32>(copyH);
         bool oldCurCovered = !m_hasDrawnCursor || m_lastDrawnCursorRect.Empty();
@@ -482,11 +484,15 @@ void BareWcPresenter::Present(
         for (keel::usize i = 0u; i < dirtyRects.size(); ++i) {
             const Rect& r = dirtyRects[i];
             if (r.w <= 0.0f || r.h <= 0.0f) continue;
+            const keel::i32 rx0 = keel::floor_i32(r.x * scale) - 2;
+            const keel::i32 ry0 = keel::floor_i32(r.y * scale) - 2;
+            const keel::i32 rx1 = keel::ceil_i32(r.Right() * scale) + 2;
+            const keel::i32 ry1 = keel::ceil_i32(r.Bottom() * scale) + 2;
             const IntRect expRect{
-                keel::max(0, (keel::floor_i32(r.x) - 2) & ~1),
-                keel::max(0, keel::floor_i32(r.y) - 2),
-                keel::min(maxW, (keel::ceil_i32(r.Right()) + 2 + 1) & ~1),
-                keel::min(maxH, keel::ceil_i32(r.Bottom()) + 2)
+                keel::max(0, rx0 & ~1),
+                keel::max(0, ry0),
+                keel::min(maxW, (rx1 + 1) & ~1),
+                keel::min(maxH, ry1)
             };
             copyRectToFront(expRect);
             if (!oldCurCovered && rectContains(expRect, m_lastDrawnCursorRect)) {
@@ -504,12 +510,11 @@ void BareWcPresenter::Present(
         for (keel::usize i = 0u; i < dirtyRects.size(); ++i) {
             const Rect& r = dirtyRects[i];
             if (r.w <= 0.0f || r.h <= 0.0f) continue;
-            FlushRectLocked(IntRect{
-                keel::floor_i32(r.x) - 2,
-                keel::floor_i32(r.y) - 2,
-                keel::ceil_i32(r.Right()) + 2,
-                keel::ceil_i32(r.Bottom()) + 2
-            });
+            const keel::i32 rx0 = keel::floor_i32(r.x * scale) - 2;
+            const keel::i32 ry0 = keel::floor_i32(r.y * scale) - 2;
+            const keel::i32 rx1 = keel::ceil_i32(r.Right() * scale) + 2;
+            const keel::i32 ry1 = keel::ceil_i32(r.Bottom() * scale) + 2;
+            FlushRectLocked(IntRect{rx0, ry0, rx1, ry1});
         }
         if (!newCurCovered) {
             FlushRectLocked(newCurRect);

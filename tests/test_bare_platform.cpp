@@ -425,6 +425,49 @@ void TestWcPresenterFrontSurfaceIsolation() {
     CheckEq(presenter.CursorY(), 95, "MoveCursor oversized Y clamped to height - 1");
 }
 
+void TestWcPresenterScaledDirtyRects() {
+    constexpr keel::u32 kW = 128u;
+    constexpr keel::u32 kH = 96u;
+    constexpr keel::u32 baseSrc = 0xFF332211u;  // ABGR (R=11, G=22, B=33)
+    constexpr keel::u32 baseBg = 0xFF112233u;   // BGRA
+    constexpr keel::u32 patchSrc = 0xFF66EE44u; // ABGR (R=44, G=EE, B=66)
+    constexpr keel::u32 patchBg = 0xFF44EE66u;  // BGRA
+
+    keel::Array<keel::u32> src;
+    src.resize(keel::as<keel::usize>(kW) * kH, baseSrc);
+    keel::Array<keel::u8> vram;
+    vram.resize(keel::as<keel::usize>(kW) * kH * 4u, 0u);
+    auto* vram32 = reinterpret_cast<keel::u32*>(vram.data());
+
+    guikit::bare::BareWcPresenter presenter;
+    presenter.Attach(MakeBgraFb(kW, kH), keel::MutByteRef(vram.data(), vram.size()));
+    presenter.UpdateCursor(0, 0, guikit::CursorType::Default, false);
+    presenter.Present(src.data(), kW, kH, kW, {}, true);
+
+    // 150% UI zoom: logical {10, 10, 40, 40} -> physical [15..75) x [15..75) (expanded [13..77))
+    for (keel::usize i = 0u; i < src.size(); ++i) {
+        src[i] = patchSrc;
+    }
+    const guikit::Rect dirty150[1] = {guikit::Rect{10.0f, 10.0f, 40.0f, 40.0f}};
+    presenter.Present(src.data(), kW, kH, kW, keel::ArrayRef<guikit::Rect>(dirty150, 1u), false, 1.5f);
+    CheckEq(vram32[keel::as<keel::usize>(65u) * kW + 65u], patchBg, "150% scaled dirty rect updates (65,65)");
+    CheckEq(vram32[keel::as<keel::usize>(8u) * kW + 8u], baseBg, "150% scaled dirty rect leaves (8,8) untouched");
+    CheckEq(vram32[keel::as<keel::usize>(90u) * kW + 90u], baseBg, "150% scaled dirty rect leaves (90,90) untouched");
+
+    // Reset VRAM and test 75% UI zoom: logical {40, 40, 40, 40} -> physical [30..60) x [30..60) (expanded [28..62))
+    for (keel::usize i = 0u; i < src.size(); ++i) {
+        src[i] = baseSrc;
+    }
+    presenter.Present(src.data(), kW, kH, kW, {}, true);
+    for (keel::usize i = 0u; i < src.size(); ++i) {
+        src[i] = patchSrc;
+    }
+    const guikit::Rect dirty75[1] = {guikit::Rect{40.0f, 40.0f, 40.0f, 40.0f}};
+    presenter.Present(src.data(), kW, kH, kW, keel::ArrayRef<guikit::Rect>(dirty75, 1u), false, 0.75f);
+    CheckEq(vram32[keel::as<keel::usize>(45u) * kW + 45u], patchBg, "75% scaled dirty rect updates (45,45)");
+    CheckEq(vram32[keel::as<keel::usize>(70u) * kW + 70u], baseBg, "75% scaled dirty rect leaves (70,70) untouched");
+}
+
 } // namespace
 
 int main() {
@@ -434,8 +477,9 @@ int main() {
     TestInputTranslatorPointerAndPs2();
     TestEndToEndSwCanvasAndWcPresenter();
     TestWcPresenterFrontSurfaceIsolation();
+    TestWcPresenterScaledDirtyRects();
     if (g_failures == 0) {
-        keel::println("[PASS] test_bare_platform (6/6 tests)");
+        keel::println("[PASS] test_bare_platform (7/7 tests)");
         return 0;
     }
     keel::eprintln("[FAIL] test_bare_platform: {} failure(s)", g_failures);

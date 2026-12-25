@@ -39,14 +39,16 @@ public:
     /// Fills the entire attached WC framebuffer with a solid opaque background color.
     void Clear(Color bgColor) noexcept;
 
-    /// Flushes dirty rectangles (or full surface) from `srcAbgr` into WC VRAM with software cursor overlay.
+    /// Flushes dirty rectangles (in logical dp scaled by `dirtyRectScale` -> physical pixels)
+    /// from `srcAbgr` into WC VRAM with software cursor overlay.
     void Present(
         const keel::u32* srcAbgr,
         keel::u32 srcW,
         keel::u32 srcH,
         keel::u32 srcStride,
         keel::ArrayRef<Rect> dirtyRects,
-        bool fullRepaint
+        bool fullRepaint,
+        keel::f32 dirtyRectScale = 1.0f
     ) noexcept;
 
     /// Updates cursor position/shape/visibility and immediately repaints ONLY old + new cursor rects

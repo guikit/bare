@@ -21,6 +21,7 @@ BarePlatformWindow::~BarePlatformWindow() {
 
 bool BarePlatformWindow::Create(const PlatformWindowDesc& desc, Context& ui, WindowHostCallbacks callbacks) {
     StopInputWorker();
+    m_boundUi = &ui;
     m_callbacks = keel::move(callbacks);
     m_vsync = desc.vsync;
     m_closeRequested.store(false, keel::MemoryOrder::Release);
@@ -85,6 +86,7 @@ bool BarePlatformWindow::Create(const PlatformWindowDesc& desc, Context& ui, Win
 void BarePlatformWindow::Destroy() noexcept {
     StopInputWorker();
     m_presenter.Detach();
+    m_boundUi = nullptr;
     m_callbacks = {};
     m_clipboard.clear();
 }
@@ -483,9 +485,12 @@ void BarePlatformWindow::PresentCpuFramebuffer(
     SurfacePixelFormat /*format*/,
     keel::ArrayRef<Rect> dirtyRects,
     bool fullRepaint,
-    ICanvas& /*canvas*/
+    ICanvas& canvas
 ) noexcept {
-    m_presenter.Present(pixels, width, height, stride, dirtyRects, fullRepaint);
+    const keel::f32 pxPerDp = (m_boundUi != nullptr)
+        ? m_boundUi->GetPixelsPerDp()
+        : canvas.GetScale();
+    m_presenter.Present(pixels, width, height, stride, dirtyRects, fullRepaint, pxPerDp);
 }
 
 } // namespace guikit::bare
