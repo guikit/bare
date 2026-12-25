@@ -15,6 +15,7 @@ option(GUIKIT_BARE_BUILD_TESTS "Build GuiKit Bare unit and QEMU tests" ${PROJECT
 option(GUIKIT_BARE_BUILD_LIVE "Build interactive GuiKit Bare graphical workstation image" ON)
 option(GUIKIT_BARE_BUILD_SHOWROOM "Build GuiKit Showroom bare-metal boot image when showroom exists" ON)
 option(GUIKIT_BARE_INSTALL "Enable CMake install targets for guikit_bare" ${PROJECT_IS_TOP_LEVEL})
+option(GUIKIT_BARE_WITH_HIGHWAY "Enable Google Highway multi-target SIMD in guikit_bare" ON)
 
 if (GUIKIT_BARE_BUILD_TESTS)
     enable_testing()
@@ -63,6 +64,11 @@ set(GUIKIT_BARE_SOURCES
     src/guikit/bare/input_keymap.cpp
     src/guikit/bare/wc_presenter.cpp
 )
+set(_BARE_USE_HWY OFF)
+if (GUIKIT_BARE_WITH_HIGHWAY AND TARGET hwy)
+    set(_BARE_USE_HWY ON)
+    list(APPEND GUIKIT_BARE_SOURCES src/guikit/bare/wc_presenter_highway.cpp)
+endif()
 
 if (KEEL_BARE_FREESTANDING OR KEEL_FREESTANDING OR CMAKE_SYSTEM_NAME STREQUAL "Generic")
     list(APPEND GUIKIT_BARE_SOURCES
@@ -79,9 +85,18 @@ target_include_directories(guikit_bare
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 target_compile_definitions(guikit_bare PRIVATE GUIKIT_BARE_BUILDING_LIBRARY=1)
 target_link_libraries(guikit_bare PUBLIC guikit::core guikit::sw guikit::gl keel::bare)
+if (_BARE_USE_HWY)
+    target_link_libraries(guikit_bare PRIVATE hwy)
+    target_compile_definitions(guikit_bare PRIVATE GUIKIT_BARE_WITH_HIGHWAY=1)
+    if (MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set_source_files_properties(src/guikit/bare/wc_presenter_highway.cpp PROPERTIES COMPILE_OPTIONS "/wd4127;/bigobj")
+    endif()
+endif()
 
 set(_BARE_STANDALONE_HEADERS ${GUIKIT_BARE_BUILD_TESTS})
 if (KEEL_BARE_FREESTANDING OR KEEL_FREESTANDING OR CMAKE_SYSTEM_NAME STREQUAL "Generic")
@@ -91,6 +106,7 @@ endif()
 if (COMMAND keel_enforce_guidelines)
     keel_enforce_guidelines(guikit_bare
         HEADERS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        ALLOWED_ANGLE_PREFIXES "hwy/"
         STANDALONE_HEADERS ${_BARE_STANDALONE_HEADERS}
         TEST_NAME guikit_bare_header_purity_scan
     )

@@ -12,6 +12,13 @@
 
 namespace guikit::bare {
 
+#if defined(GUIKIT_BARE_WITH_HIGHWAY) && GUIKIT_BARE_WITH_HIGHWAY
+namespace detail {
+void ConvertAbgrRowToBgraHwy(keel::u32* dst, const keel::u32* src, keel::usize count) noexcept;
+void ConvertAbgrRowToRgbaHwy(keel::u32* dst, const keel::u32* src, keel::usize count) noexcept;
+} // namespace detail
+#endif
+
 namespace {
 
 enum class CursorPixel : keel::u8 {
@@ -209,6 +216,10 @@ struct CursorSample {
 }
 
 inline void ConvertAbgrRowToBgra(keel::u32* dst, const keel::u32* src, keel::usize count) noexcept {
+#if defined(GUIKIT_BARE_WITH_HIGHWAY) && GUIKIT_BARE_WITH_HIGHWAY
+    detail::ConvertAbgrRowToBgraHwy(dst, src, count);
+    return;
+#else
     keel::usize i = 0u;
 #if defined(GUIKIT_BARE_SIMD_NEON)
     const uint32x4_t maskG  = vdupq_n_u32(0x0000FF00u);
@@ -237,6 +248,7 @@ inline void ConvertAbgrRowToBgra(keel::u32* dst, const keel::u32* src, keel::usi
         const keel::u32 px = src[i];
         dst[i] = 0xFF000000u | ((px & 0xFFu) << 16u) | (px & 0x0000FF00u) | ((px >> 16u) & 0xFFu);
     }
+#endif
 }
 
 inline void WriteRowSequentialWc(keel::u8* dst, const keel::u32* src, keel::usize pixelCount) noexcept {
@@ -397,9 +409,13 @@ void BareWcPresenter::FlushRectLocked(IntRect rect) noexcept {
         if (m_fb.format == keel::bare::PixelFormat::Bgra8888) {
             ConvertAbgrRowToBgra(stage, srcRow, spanPx);
         } else if (m_fb.format == keel::bare::PixelFormat::Rgba8888) {
+#if defined(GUIKIT_BARE_WITH_HIGHWAY) && GUIKIT_BARE_WITH_HIGHWAY
+            detail::ConvertAbgrRowToRgbaHwy(stage, srcRow, spanPx);
+#else
             for (keel::usize i = 0u; i < spanPx; ++i) {
                 stage[i] = srcRow[i] | 0xFF000000u;
             }
+#endif
         } else {
             for (keel::usize i = 0u; i < spanPx; ++i) {
                 stage[i] = EncodeAbgrToFb(m_fb, srcRow[i]);
