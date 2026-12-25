@@ -1,8 +1,9 @@
 #pragma once
 
 // ==============================================================================
-// GuiKit Bare-Metal Platform Module (keel::bare + guikit::sw)
-// Supports AArch64 (QEMU virt / RPi4) and x86_64 UEFI (QEMU OVMF / PCs)
+// GuiKit Bare-Metal Platform Module (keel::bare Display/GLES3 HAL)
+// Supports guikit::gl (OpenGL ES 3.0) + guikit::sw across x86_64 UEFI, AArch64,
+// RISC-V 64, and LoongArch64
 // ==============================================================================
 
 #include "guikit/core.hpp"

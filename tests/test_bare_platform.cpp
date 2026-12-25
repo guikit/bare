@@ -533,6 +533,207 @@ void TestWcPresenterHardwareCursorAndRasterize64() {
     Check(cov15 > (outlineCount + fillCount) && cov20 > cov15, "HiDPI cursor coverage increases with scale");
 }
 
+void TestWcPresenterDoubleBufferedDisplayDriver() {
+    class MockDoubleDisplay final : public keel::bare::DisplayDriver {
+    public:
+        MockDoubleDisplay(keel::u32 w, keel::u32 h) : m_fb(MakeBgraFb(w, h)) {
+            const keel::usize bytes = keel::as<keel::usize>(w) * keel::as<keel::usize>(h) * 4u;
+            m_buf[0].resize(bytes, 0u);
+            m_buf[1].resize(bytes, 0u);
+        }
+
+        [[nodiscard]] keel::bare::GpuBackendKind backend_kind() const noexcept override {
+            return keel::bare::GpuBackendKind::Intel;
+        }
+        [[nodiscard]] keel::StringRef backend_name() const noexcept override { return "mock-double"; }
+        [[nodiscard]] keel::bare::DisplayCaps display_caps() const noexcept override {
+            return keel::bare::DisplayCaps{false, true, true, false, false, m_fb.width, m_fb.height};
+        }
+        [[nodiscard]] keel::u32 display_width() const noexcept override { return m_fb.width; }
+        [[nodiscard]] keel::u32 display_height() const noexcept override { return m_fb.height; }
+        [[nodiscard]] const keel::bare::FramebufferInfo& display_fb_info() const noexcept override { return m_fb; }
+        [[nodiscard]] keel::MutByteRef display_scanout_bytes() noexcept override {
+            return scanout_bytes(back_scanout_index());
+        }
+        [[nodiscard]] keel::ByteRef display_scanout_bytes() const noexcept override {
+            return scanout_bytes(back_scanout_index());
+        }
+        [[nodiscard]] keel::u32 scanout_count() const noexcept override { return 2u; }
+        [[nodiscard]] keel::u32 active_scanout_index() const noexcept override { return m_active; }
+        [[nodiscard]] keel::u32 back_scanout_index() const noexcept override { return 1u - m_active; }
+        [[nodiscard]] keel::MutByteRef scanout_bytes(keel::u32 idx) noexcept override {
+            return (idx < 2u) ? keel::MutByteRef(m_buf[idx].data(), m_buf[idx].size()) : keel::MutByteRef{};
+        }
+        [[nodiscard]] keel::ByteRef scanout_bytes(keel::u32 idx) const noexcept override {
+            return (idx < 2u) ? keel::ByteRef(m_buf[idx].data(), m_buf[idx].size()) : keel::ByteRef{};
+        }
+        [[nodiscard]] keel::Error flip_scanout(keel::u32 idx, bool wait_vsync = true) noexcept override {
+            if (idx >= 2u) return keel::Error{keel::ErrorCode::InvalidArgument, 0};
+            m_active = idx;
+            m_lastWaitVsync = wait_vsync;
+            ++m_flipCalls;
+            return keel::Error::ok();
+        }
+        void display_flush_rect(keel::u32 x, keel::u32 y, keel::u32 w, keel::u32 h) noexcept override {
+            ++m_flushRectCalls;
+            keel::bare::copy_dirty_rect_bgra32(
+                scanout_bytes(m_active),
+                scanout_bytes(back_scanout_index()),
+                m_fb.width, m_fb.height, m_fb.pitch_bytes,
+                x, y, w, h
+            );
+        }
+
+        keel::bare::FramebufferInfo m_fb{};
+        keel::Array<keel::u8> m_buf[2]{};
+        keel::u32 m_active = 0u;
+        keel::u64 m_flipCalls = 0u;
+        keel::u64 m_flushRectCalls = 0u;
+        bool m_lastWaitVsync = true;
+    };
+
+    constexpr keel::u32 kW = 128u;
+    constexpr keel::u32 kH = 96u;
+    constexpr keel::u32 kBaseSrc = 0xFF302010u; // ABGR -> R=0x10, G=0x20, B=0x30 -> BGRA 0xFF102030
+    constexpr keel::u32 kBaseBg = 0xFF102030u;
+    constexpr keel::u32 kPatchSrc = 0xFF0080FFu; // ABGR -> R=0xFF, G=0x80, B=0x00 -> BGRA 0xFFFF8000
+    constexpr keel::u32 kPatchBg = 0xFFFF8000u;
+
+    MockDoubleDisplay disp(kW, kH);
+    guikit::bare::BareWcPresenter presenter;
+    presenter.AttachDisplay(disp);
+    Check(presenter.AttachedDisplay() == &disp, "AttachedDisplay points to mock double-buffered driver");
+    presenter.SetHardwareCursorEnabled(false);
+
+    // 1. Clear() fills back buffer 1 and flips it to active front buffer 1.
+    presenter.Clear(guikit::Color(0x10u, 0x20u, 0x30u, 0xFFu));
+    CheckEq(presenter.FlipCount(), keel::u64{1u}, "double-buf Clear() increments FlipCount to 1");
+    CheckEq(disp.active_scanout_index(), 1u, "double-buf Clear() flips buffer 1 active");
+    const auto* activeAfterClear = reinterpret_cast<const keel::u32*>(disp.m_buf[1].data());
+    CheckEq(activeAfterClear[0], kBaseBg, "double-buf Clear() writes BGRA color into active buffer");
+
+    // 2. Full repaint renders into back buffer 0 and flips to buffer 0 with waitVsync=false.
+    keel::Array<keel::u32> src;
+    src.resize(keel::as<keel::usize>(kW) * kH, kBaseSrc);
+    presenter.UpdateCursor(20, 20, guikit::CursorType::Hidden, false);
+    presenter.Present(src.data(), kW, kH, kW, {}, true, 1.0f, false);
+    CheckEq(presenter.FlipCount(), keel::u64{2u}, "double-buf full Present() increments FlipCount to 2");
+    CheckEq(disp.active_scanout_index(), 0u, "double-buf full Present() flips buffer 0 active");
+    Check(!disp.m_lastWaitVsync, "double-buf full Present() forwards waitVsync=false");
+    CheckEq(disp.m_flushRectCalls, keel::u64{0u}, "double-buf full Present() does not call display_flush_rect");
+
+    // 3. Partial dirty-rect updates ONLY rect in back buffer 1 and copies it into active front buffer 0.
+    for (keel::usize i = 0u; i < src.size(); ++i) {
+        src[i] = kPatchSrc;
+    }
+    const guikit::Rect dirty[1] = {guikit::Rect{10.0f, 12.0f, 10.0f, 10.0f}};
+    presenter.Present(src.data(), kW, kH, kW, keel::ArrayRef<guikit::Rect>(dirty, 1u), false);
+    CheckEq(disp.active_scanout_index(), 0u, "double-buf partial Present() keeps active buffer 0");
+    CheckEq(disp.m_flushRectCalls, keel::u64{1u}, "double-buf partial Present() calls display_flush_rect once");
+    const auto* front0 = reinterpret_cast<const keel::u32*>(disp.m_buf[0].data());
+    CheckEq(front0[keel::as<keel::usize>(15u) * kW + 15u], kPatchBg, "double-buf dirty rect interior copied to front");
+    CheckEq(front0[keel::as<keel::usize>(5u) * kW + 5u], kBaseBg, "double-buf outside dirty rect (5,5) untouched");
+    CheckEq(front0[keel::as<keel::usize>(50u) * kW + 50u], kBaseBg, "double-buf outside dirty rect (50,50) untouched");
+
+    // 4. Software-cursor fallback on double-buffered driver flushes old+new tiles to active front buffer 0.
+    for (keel::usize i = 0u; i < src.size(); ++i) {
+        src[i] = kBaseSrc;
+    }
+    presenter.Present(src.data(), kW, kH, kW, {}, true, 1.0f, true); // flips back to buffer 1
+    CheckEq(disp.active_scanout_index(), 1u, "double-buf restore full Present() flips to buffer 1");
+    const keel::u64 flushesBeforeCur = disp.m_flushRectCalls;
+    presenter.UpdateCursor(20, 20, guikit::CursorType::Default, true);
+    Check(disp.m_flushRectCalls > flushesBeforeCur, "double-buf UpdateCursor flushes cursor tile");
+    presenter.MoveCursor(80, 50);
+    const auto* front1 = reinterpret_cast<const keel::u32*>(disp.m_buf[1].data());
+    bool oldRestored = true;
+    for (keel::u32 y = 20u; y < 40u; ++y) {
+        for (keel::u32 x = 20u; x < 34u; ++x) {
+            if (front1[keel::as<keel::usize>(y) * kW + x] != kBaseBg) {
+                oldRestored = false;
+            }
+        }
+    }
+    Check(oldRestored, "double-buf MoveCursor restores old tile on active front buffer");
+    bool sawNewCursor = false;
+    for (keel::u32 y = 50u; y < 70u; ++y) {
+        for (keel::u32 x = 80u; x < 94u; ++x) {
+            if (front1[keel::as<keel::usize>(y) * kW + x] != kBaseBg) {
+                sawNewCursor = true;
+            }
+        }
+    }
+    Check(sawNewCursor, "double-buf MoveCursor draws cursor on active front buffer");
+}
+
+void TestWcPresenterSingleBufferFlushDisplayDriver() {
+    class MockSingleDisplay final : public keel::bare::DisplayDriver {
+    public:
+        MockSingleDisplay(keel::u32 w, keel::u32 h) : m_fb(MakeBgraFb(w, h)) {
+            m_buf.resize(keel::as<keel::usize>(w) * keel::as<keel::usize>(h) * 4u, 0u);
+        }
+
+        [[nodiscard]] keel::bare::GpuBackendKind backend_kind() const noexcept override {
+            return keel::bare::GpuBackendKind::VirtioGpu;
+        }
+        [[nodiscard]] keel::StringRef backend_name() const noexcept override { return "mock-single"; }
+        [[nodiscard]] keel::bare::DisplayCaps display_caps() const noexcept override {
+            return keel::bare::DisplayCaps{true, false, false, false, false, m_fb.width, m_fb.height};
+        }
+        [[nodiscard]] keel::u32 display_width() const noexcept override { return m_fb.width; }
+        [[nodiscard]] keel::u32 display_height() const noexcept override { return m_fb.height; }
+        [[nodiscard]] const keel::bare::FramebufferInfo& display_fb_info() const noexcept override { return m_fb; }
+        [[nodiscard]] keel::MutByteRef display_scanout_bytes() noexcept override {
+            return keel::MutByteRef(m_buf.data(), m_buf.size());
+        }
+        [[nodiscard]] keel::ByteRef display_scanout_bytes() const noexcept override {
+            return keel::ByteRef(m_buf.data(), m_buf.size());
+        }
+        void display_flush_rect(keel::u32 x, keel::u32 y, keel::u32 w, keel::u32 h) noexcept override {
+            ++m_flushRectCalls;
+            m_lastX = x;
+            m_lastY = y;
+            m_lastW = w;
+            m_lastH = h;
+        }
+        void display_flush_full() noexcept override {
+            ++m_flushFullCalls;
+        }
+
+        keel::bare::FramebufferInfo m_fb{};
+        keel::Array<keel::u8> m_buf{};
+        keel::u64 m_flushFullCalls = 0u;
+        keel::u64 m_flushRectCalls = 0u;
+        keel::u32 m_lastX = 0u;
+        keel::u32 m_lastY = 0u;
+        keel::u32 m_lastW = 0u;
+        keel::u32 m_lastH = 0u;
+    };
+
+    constexpr keel::u32 kW = 128u;
+    constexpr keel::u32 kH = 96u;
+    MockSingleDisplay disp(kW, kH);
+    guikit::bare::BareWcPresenter presenter;
+    presenter.AttachDisplay(disp);
+    presenter.SetHardwareCursorEnabled(true);
+
+    keel::Array<keel::u32> src;
+    src.resize(keel::as<keel::usize>(kW) * kH, 0xFF223344u);
+    presenter.Present(src.data(), kW, kH, kW, {}, true);
+    CheckEq(disp.m_flushFullCalls, keel::u64{1u}, "single-buf full Present() calls display_flush_full");
+    CheckEq(disp.m_flushRectCalls, keel::u64{0u}, "single-buf full Present() skips display_flush_rect");
+    CheckEq(presenter.FlipCount(), keel::u64{0u}, "single-buf driver never increments FlipCount");
+
+    // Logical {11, 12, 9, 10} expanded by +-2 -> [9..22) x [10..24), X aligned to 2px -> [8..22) x [10..24) => 14x14
+    const guikit::Rect dirty[1] = {guikit::Rect{11.0f, 12.0f, 9.0f, 10.0f}};
+    presenter.Present(src.data(), kW, kH, kW, keel::ArrayRef<guikit::Rect>(dirty, 1u), false, 1.0f);
+    CheckEq(disp.m_flushRectCalls, keel::u64{1u}, "single-buf partial Present() calls display_flush_rect once");
+    CheckEq(disp.m_lastX, 8u, "single-buf partial flush X aligned to 2px (8)");
+    CheckEq(disp.m_lastY, 10u, "single-buf partial flush Y (10)");
+    CheckEq(disp.m_lastW, 14u, "single-buf partial flush W (14)");
+    CheckEq(disp.m_lastH, 14u, "single-buf partial flush H (14)");
+}
+
 } // namespace
 
 int main() {
@@ -544,8 +745,10 @@ int main() {
     TestWcPresenterFrontSurfaceIsolation();
     TestWcPresenterScaledDirtyRects();
     TestWcPresenterHardwareCursorAndRasterize64();
+    TestWcPresenterDoubleBufferedDisplayDriver();
+    TestWcPresenterSingleBufferFlushDisplayDriver();
     if (g_failures == 0) {
-        keel::println("[PASS] test_bare_platform (8/8 tests)");
+        keel::println("[PASS] test_bare_platform (10/10 tests)");
         return 0;
     }
     keel::eprintln("[FAIL] test_bare_platform: {} failure(s)", g_failures);

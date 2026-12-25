@@ -277,6 +277,8 @@ inline void WriteRowSequentialWc(keel::u8* dst, const keel::u32* src, keel::usiz
 
 void BareWcPresenter::Attach(const keel::bare::FramebufferInfo& fbInfo, keel::MutByteRef vramWc) noexcept {
     keel::LockGuard<keel::Mutex> guard(m_lock);
+    m_display = nullptr;
+    m_flipCount = 0u;
     m_fb = fbInfo;
     m_vram = vramWc;
     m_hasDrawnCursor = false;
@@ -294,8 +296,33 @@ void BareWcPresenter::Attach(const keel::bare::FramebufferInfo& fbInfo, keel::Mu
     m_cursorMovePending.store(false, keel::MemoryOrder::Release);
 }
 
+void BareWcPresenter::AttachDisplay(keel::bare::DisplayDriver& display) noexcept {
+    keel::LockGuard<keel::Mutex> guard(m_lock);
+    if (m_display != &display) {
+        m_flipCount = 0u;
+    }
+    m_display = &display;
+    m_fb = display.display_fb_info();
+    m_vram = display.display_scanout_bytes();
+    m_hasDrawnCursor = false;
+    m_lastDrawnCursorRect = {};
+    m_frontSurface.clear();
+    m_frontW = 0u;
+    m_frontH = 0u;
+    m_hasFrontSurface = false;
+    if (m_fb.width > 0u) {
+        m_stagingRow.resize(keel::as<keel::usize>(m_fb.width) + 4u, 0u);
+        m_cursorX = keel::as<keel::i32>(m_fb.width / 2u);
+        m_cursorY = keel::as<keel::i32>(m_fb.height / 2u);
+    }
+    m_desiredCursorPacked.store(PackCursorPos(m_cursorX, m_cursorY), keel::MemoryOrder::Release);
+    m_cursorMovePending.store(false, keel::MemoryOrder::Release);
+}
+
 void BareWcPresenter::Detach() noexcept {
     keel::LockGuard<keel::Mutex> guard(m_lock);
+    m_display = nullptr;
+    m_flipCount = 0u;
     m_fb = {};
     m_vram = {};
     m_frontSurface.clear();
@@ -309,6 +336,10 @@ void BareWcPresenter::Detach() noexcept {
 
 void BareWcPresenter::Clear(Color bgColor) noexcept {
     keel::LockGuard<keel::Mutex> guard(m_lock);
+    if (m_display != nullptr) {
+        m_fb = m_display->display_fb_info();
+        m_vram = m_display->display_scanout_bytes();
+    }
     if (!IsAttachedLocked() || m_fb.width == 0u || m_fb.height == 0u) {
         return;
     }
@@ -347,6 +378,17 @@ void BareWcPresenter::Clear(Color bgColor) noexcept {
             WriteRowSequentialWc(m_vram.data() + byteOff, stage, widthPx);
         }
     }
+    if (m_display != nullptr) {
+        if (m_display->display_caps().has_page_flip && m_display->scanout_count() > 1u) {
+            if (m_display->flip_scanout(m_display->back_scanout_index(), false).is_ok()) {
+                ++m_flipCount;
+            }
+            m_fb = m_display->display_fb_info();
+            m_vram = m_display->display_scanout_bytes();
+        } else {
+            m_display->display_flush_full();
+        }
+    }
     m_hasDrawnCursor = false;
     m_lastDrawnCursorRect = {};
 }
@@ -369,7 +411,11 @@ BareWcPresenter::IntRect BareWcPresenter::CursorBoundsLocked(keel::i32 x, keel::
     };
 }
 
-void BareWcPresenter::FlushRectLocked(IntRect rect) noexcept {
+void BareWcPresenter::FlushRectLocked(IntRect rect, bool notifyDisplay) noexcept {
+    if (m_display != nullptr) {
+        m_fb = m_display->display_fb_info();
+        m_vram = m_display->display_scanout_bytes();
+    }
     if (!IsAttachedLocked() || !m_hasFrontSurface || m_frontW == 0u || m_frontH == 0u) return;
 
     const keel::u32* srcAbgr = m_frontSurface.data();
@@ -443,6 +489,14 @@ void BareWcPresenter::FlushRectLocked(IntRect rect) noexcept {
         }
     }
     m_pixelsFlushed += keel::as<keel::u64>(spanPx) * keel::as<keel::u64>(y1 - y0);
+    if (notifyDisplay && m_display != nullptr) {
+        m_display->display_flush_rect(
+            keel::as<keel::u32>(x0),
+            keel::as<keel::u32>(y0),
+            keel::as<keel::u32>(x1 - x0),
+            keel::as<keel::u32>(y1 - y0)
+        );
+    }
 }
 
 void BareWcPresenter::Present(
@@ -452,9 +506,14 @@ void BareWcPresenter::Present(
     keel::u32 srcStride,
     keel::ArrayRef<Rect> dirtyRects,
     bool fullRepaint,
-    keel::f32 dirtyRectScale
+    keel::f32 dirtyRectScale,
+    bool waitVsync
 ) noexcept {
     keel::LockGuard<keel::Mutex> guard(m_lock);
+    if (m_display != nullptr) {
+        m_fb = m_display->display_fb_info();
+        m_vram = m_display->display_scanout_bytes();
+    }
     if (!IsAttachedLocked() || !srcAbgr || srcW == 0u || srcH == 0u || srcStride < srcW) return;
 
     const keel::u32 copyW = keel::min(m_fb.width, srcW);
@@ -495,7 +554,18 @@ void BareWcPresenter::Present(
     if (fullRepaint || dirtyRects.empty()) {
         const IntRect fullRect{0, 0, keel::as<keel::i32>(copyW), keel::as<keel::i32>(copyH)};
         copyRectToFront(fullRect);
-        FlushRectLocked(fullRect);
+        FlushRectLocked(fullRect, false);
+        if (m_display != nullptr) {
+            if (m_display->display_caps().has_page_flip && m_display->scanout_count() > 1u) {
+                if (m_display->flip_scanout(m_display->back_scanout_index(), waitVsync).is_ok()) {
+                    ++m_flipCount;
+                }
+                m_fb = m_display->display_fb_info();
+                m_vram = m_display->display_scanout_bytes();
+            } else {
+                m_display->display_flush_full();
+            }
+        }
     } else {
         auto rectContains = [](IntRect outer, IntRect inner) noexcept -> bool {
             return inner.Empty() ||
@@ -532,7 +602,7 @@ void BareWcPresenter::Present(
 
         // Skip redundant cursor tile flushes when dirty rects already cover them.
         if (!oldCurCovered) {
-            FlushRectLocked(m_lastDrawnCursorRect);
+            FlushRectLocked(m_lastDrawnCursorRect, true);
         }
         for (keel::usize i = 0u; i < dirtyRects.size(); ++i) {
             const Rect& r = dirtyRects[i];
@@ -541,10 +611,10 @@ void BareWcPresenter::Present(
             const keel::i32 ry0 = keel::floor_i32(r.y * scale) - 2;
             const keel::i32 rx1 = keel::ceil_i32(r.Right() * scale) + 2;
             const keel::i32 ry1 = keel::ceil_i32(r.Bottom() * scale) + 2;
-            FlushRectLocked(IntRect{rx0, ry0, rx1, ry1});
+            FlushRectLocked(IntRect{rx0, ry0, rx1, ry1}, true);
         }
         if (!newCurCovered) {
-            FlushRectLocked(newCurRect);
+            FlushRectLocked(newCurRect, true);
         }
     }
 
@@ -586,10 +656,10 @@ void BareWcPresenter::UpdateCursorLocked(keel::i32 x, keel::i32 y, CursorType cu
 
     const IntRect newRect = m_cursorVisible ? CursorBoundsLocked(m_cursorX, m_cursorY, m_cursorType) : IntRect{};
     if (!oldRect.Empty()) {
-        FlushRectLocked(oldRect);
+        FlushRectLocked(oldRect, true);
     }
     if (!newRect.Empty()) {
-        FlushRectLocked(newRect);
+        FlushRectLocked(newRect, true);
     }
     m_lastDrawnCursorRect = newRect;
     m_hasDrawnCursor = !newRect.Empty();
@@ -619,7 +689,7 @@ void BareWcPresenter::SetHardwareCursorEnabled(bool enabled) noexcept {
     m_hasDrawnCursor = false;
     m_lastDrawnCursorRect = {};
     if (enabled && !oldRect.Empty()) {
-        FlushRectLocked(oldRect);
+        FlushRectLocked(oldRect, true);
     }
 }
 
@@ -633,11 +703,11 @@ void BareWcPresenter::SetCursorScale(keel::f32 dpiScale) noexcept {
     m_cursorScale = clamped;
     if (!m_hwCursorEnabled && m_hasFrontSurface && m_frontW > 0u && m_frontH > 0u) {
         if (!oldRect.Empty()) {
-            FlushRectLocked(oldRect);
+            FlushRectLocked(oldRect, true);
         }
         const IntRect newRect = m_cursorVisible ? CursorBoundsLocked(m_cursorX, m_cursorY, m_cursorType) : IntRect{};
         if (!newRect.Empty()) {
-            FlushRectLocked(newRect);
+            FlushRectLocked(newRect, true);
         }
         m_lastDrawnCursorRect = newRect;
         m_hasDrawnCursor = !newRect.Empty();

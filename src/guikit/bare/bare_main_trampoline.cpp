@@ -88,6 +88,7 @@ extern "C" keel::i32 bare_kernel_main(
     keel::bare::SystemSession session;
     keel::bare::SystemSessionConfig cfg{};
     cfg.map_framebuffer = true;
+    cfg.init_3d_gles3 = true;
     cfg.init_input = true;
     cfg.mount_data_vfs = true;
     cfg.format_blank_data_disk = true;

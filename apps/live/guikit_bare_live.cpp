@@ -373,12 +373,27 @@ int main() {
                 auto pres = guikit::Card(ui, {.gap = 8.0f, .height = guikit::AxisSize{guikit::SizeMode::Stretch}, .title = "Display & Presenter"});
                 if (bareWin) {
                     const auto& pr = bareWin->Presenter();
+                    const auto* disp = bareWin->GetDisplayDriver();
+                    const auto* gles = bareWin->GetGlEs3Driver();
                     guikit::Text(ui, ui.Format("Platform: {}", bareWin->GetPlatformName()));
+                    if (disp != nullptr) {
+                        guikit::Text(ui, ui.Format("Display Driver: {} ({} buf)",
+                                                   disp->backend_name(), disp->scanout_count()));
+                    }
+                    guikit::Text(ui, ui.Format("3D Renderer: {}",
+                                               (bareWin->IsGpu3dActive() && gles != nullptr)
+                                                   ? gles->backend_name()
+                                                   : keel::StringRef("SwCanvas (CPU)")));
                     guikit::Text(ui, ui.Format("Framebuffer: {}x{} pitch={}",
                                                pr.Width(), pr.Height(), pr.FramebufferInfo().pitch_bytes));
-                    guikit::Text(ui, ui.Format("Frames Presented: {}", pr.PresentCount()));
-                    guikit::Text(ui, ui.Format("Cursor Tile Flushes: {}", pr.CursorFlushCount()));
-                    guikit::Text(ui, ui.Format("Pixels Flushed (WC): {}", pr.PixelsFlushed()));
+                    if (bareWin->IsGpu3dActive()) {
+                        guikit::Text(ui, ui.Format("GPU Swaps: {}", bareWin->GpuSwapCount()));
+                    } else {
+                        guikit::Text(ui, ui.Format("Frames Presented: {}", pr.PresentCount()));
+                        guikit::Text(ui, ui.Format("Page Flips: {}", pr.FlipCount()));
+                        guikit::Text(ui, ui.Format("Cursor Tile Flushes: {}", pr.CursorFlushCount()));
+                        guikit::Text(ui, ui.Format("Pixels Flushed (WC): {}", pr.PixelsFlushed()));
+                    }
                     guikit::ProgressBar(ui, keel::as<keel::f64>(keel::clamp(st.fps / 60.0f, 0.0f, 1.0f)), 0.0, 1.0,
                                         {.showValue = false, .variant = guikit::UiVariant::Success});
                 }

@@ -33,7 +33,14 @@ bool BarePlatformWindow::Create(const PlatformWindowDesc& desc, Context& ui, Win
         m_session = GetActiveSystemSession();
     }
 
-    if (m_session && m_session->has_framebuffer()) {
+    m_display = (m_session != nullptr) ? m_session->display_driver() : nullptr;
+    if (m_display != nullptr) {
+        const auto& fb = m_display->display_fb_info();
+        m_fbWidth = keel::as<keel::i32>(fb.width);
+        m_fbHeight = keel::as<keel::i32>(fb.height);
+        UpdateDisplayMetrics(fb);
+        m_presenter.AttachDisplay(*m_display);
+    } else if (m_session != nullptr && m_session->has_framebuffer()) {
         const auto& fb = m_session->framebuffer_info();
         m_fbWidth = keel::as<keel::i32>(fb.width);
         m_fbHeight = keel::as<keel::i32>(fb.height);
@@ -55,19 +62,26 @@ bool BarePlatformWindow::Create(const PlatformWindowDesc& desc, Context& ui, Win
     m_queueHead = 0u;
     m_queueCount = 0u;
 
-    m_virglActive = false;
+    m_gles3 = nullptr;
+    m_gpu3dActive = false;
     m_gpuSwapCount = 0u;
-    if (m_session && m_session->has_virtio_gpu() &&
-        m_session->virtio_gpu().has_virgl() && m_session->pages() != nullptr) {
-        if (m_virgl.init(*m_session->pages(), m_session->virtio_gpu()).is_ok()) {
-            m_virgl.make_current();
-            m_virglActive = true;
+    if (m_session != nullptr) {
+        if (m_session->gles3_driver() == nullptr) {
+            keel::discard(m_session->ensure_gles3_driver(1u));
+        }
+        m_gles3 = m_session->gles3_driver();
+        if (m_gles3 != nullptr && m_gles3->gles_is_initialized()) {
+            m_gles3->gles_make_current();
+            m_gles3->gles_set_vsync(m_vsync);
+            m_gpu3dActive = true;
+        } else {
+            m_gles3 = nullptr;
         }
     }
 
-    const bool useHwCursor = (m_session != nullptr && m_session->has_virtio_gpu());
+    const bool useHwCursor = (m_display != nullptr && m_display->display_caps().has_hw_cursor);
     m_presenter.SetHardwareCursorEnabled(useHwCursor);
-    if (!m_virglActive) {
+    if (!m_gpu3dActive) {
         m_presenter.Clear(ui.GetThemePalette().background);
     }
     if (useHwCursor) {
@@ -76,17 +90,17 @@ bool BarePlatformWindow::Create(const PlatformWindowDesc& desc, Context& ui, Win
         keel::u32 hotX = 0u;
         keel::u32 hotY = 0u;
         BareWcPresenter::RasterizeCursorBgra64(m_activeCursor, curImg.data(), hotX, hotY, m_dpiScale);
-        m_session->virtio_gpu().set_cursor_image(
+        m_display->display_set_cursor_image(
             curImg.data(), hotX, hotY,
             keel::as<keel::u32>(m_input.PointerX()),
             keel::as<keel::u32>(m_input.PointerY()),
             m_activeCursor != CursorType::Hidden
         );
-        if (!m_virglActive) {
-            m_session->virtio_gpu().flush_2d_full();
-        }
     } else {
-        m_presenter.UpdateCursor(m_input.PointerX(), m_input.PointerY(), m_activeCursor, true);
+        m_presenter.UpdateCursor(
+            m_input.PointerX(), m_input.PointerY(),
+            m_activeCursor, m_activeCursor != CursorType::Hidden
+        );
     }
     m_lastHotplugNs = keel::monotonic_ns();
 
@@ -123,10 +137,9 @@ bool BarePlatformWindow::Create(const PlatformWindowDesc& desc, Context& ui, Win
 void BarePlatformWindow::Destroy() noexcept {
     StopRenderPool();
     StopInputWorker();
-    if (m_virglActive) {
-        m_virgl.shutdown();
-        m_virglActive = false;
-    }
+    m_gpu3dActive = false;
+    m_gles3 = nullptr;
+    m_display = nullptr;
     m_presenter.Detach();
     m_boundUi = nullptr;
     m_callbacks = {};
@@ -134,29 +147,52 @@ void BarePlatformWindow::Destroy() noexcept {
 }
 
 bool BarePlatformWindow::MakeContextCurrent() noexcept {
-    if (m_virglActive) {
-        m_virgl.make_current();
+    if (m_gpu3dActive && m_gles3 != nullptr) {
+        m_gles3->gles_make_current();
     }
     return true;
 }
 
 void BarePlatformWindow::SwapBuffers() noexcept {
-    if (m_virglActive) {
-        m_virgl.swap_buffers();
+    if (m_gpu3dActive && m_gles3 != nullptr) {
+        m_gles3->gles_swap_buffers();
         ++m_gpuSwapCount;
     }
 }
 
 GlProcAddressFn BarePlatformWindow::GetGlProcAddressFn() const noexcept {
-    return m_virglActive ? keel::bare::VirglGlEs3Context::get_proc_address_fn() : nullptr;
+    return (m_gpu3dActive && m_gles3 != nullptr) ? m_gles3->gles_proc_address_fn() : nullptr;
+}
+
+keel::StringRef BarePlatformWindow::ActiveGpuBackendName() const noexcept {
+    if (m_gpu3dActive && m_gles3 != nullptr) {
+        return m_gles3->backend_name();
+    }
+    if (m_display != nullptr) {
+        return m_display->backend_name();
+    }
+    return "none";
+}
+
+keel::ByteRef BarePlatformWindow::ActiveScanoutBytes() const noexcept {
+    if (m_display != nullptr) {
+        return m_display->scanout_bytes(m_display->active_scanout_index());
+    }
+    if (m_session != nullptr) {
+        return m_session->active_scanout_bytes();
+    }
+    return {};
 }
 
 bool BarePlatformWindow::ReadbackGpuFrame() noexcept {
-    if (!m_virglActive || !m_session || !m_session->has_virtio_gpu()) {
+    if (!m_gpu3dActive || m_gles3 == nullptr) {
         return false;
     }
-    m_virgl.flush();
-    return m_session->virtio_gpu().readback_scanout_to_dma(m_virgl.ctx_id()).is_ok();
+    m_gles3->gles_flush();
+    if (m_gles3->gles_readback_scanout().is_err()) {
+        return false;
+    }
+    return !ActiveScanoutBytes().empty();
 }
 
 void BarePlatformWindow::InputWorkerEntry(void* arg) noexcept {
@@ -425,8 +461,8 @@ void BarePlatformWindow::InputWorkerLoop() noexcept {
                 if (nx != m_workerPtrX || ny != m_workerPtrY) {
                     m_workerPtrX = nx;
                     m_workerPtrY = ny;
-                    if (m_session->has_virtio_gpu()) {
-                        m_session->virtio_gpu().move_cursor(
+                    if (m_display != nullptr && m_display->display_caps().has_hw_cursor) {
+                        m_display->display_move_cursor(
                             keel::as<keel::u32>(nx),
                             keel::as<keel::u32>(ny),
                             m_activeCursor != CursorType::Hidden
@@ -554,29 +590,35 @@ bool BarePlatformWindow::DrainQueuedEvents(Context& ui) {
 }
 
 keel::UniquePtr<ICanvas> BarePlatformWindow::CreateDefaultCanvas() {
-    if (m_virglActive) {
-        m_virgl.make_current();
-        if (auto glCanvas = guikit::gl::CreateGlEs3Canvas(
-                keel::bare::VirglGlEs3Context::get_proc_address_fn(), true)) {
-            keel::bare::console_write("[GUIKIT-BARE] Active renderer: OpenGL ES 3.0 (VirtIO-GPU VirGL 3D)\n");
+    const keel::StringRef dispName = (m_display != nullptr) ? m_display->backend_name() : keel::StringRef("none");
+    if (m_gpu3dActive && m_gles3 != nullptr) {
+        m_gles3->gles_make_current();
+        if (auto glCanvas = guikit::gl::CreateGlEs3Canvas(m_gles3->gles_proc_address_fn(), true)) {
+            keel::bare::console_write("[GUIKIT-BARE] Active renderer: OpenGL ES 3.0 (");
+            keel::bare::console_write(m_gles3->backend_name());
+            keel::bare::console_write(" on ");
+            keel::bare::console_write(dispName);
+            keel::bare::console_write(")\n");
             return glCanvas;
         }
-        keel::bare::console_write("[GUIKIT-BARE] VirGL GLES3 canvas init failed; falling back to SwCanvas\n");
-        m_virgl.shutdown();
-        m_virglActive = false;
-        m_presenter.Clear(m_boundUi ? m_boundUi->GetThemePalette().background : Color(16, 20, 28, 255));
-        if (m_session && m_session->has_virtio_gpu()) {
-            m_session->virtio_gpu().flush_2d_full();
+        keel::bare::console_write("[GUIKIT-BARE] GLES3 canvas init failed; falling back to SwCanvas\n");
+        m_gpu3dActive = false;
+        m_gles3 = nullptr;
+        if (m_session != nullptr) {
+            m_session->release_gles3_driver();
         }
+        m_presenter.Clear(m_boundUi ? m_boundUi->GetThemePalette().background : Color(16, 20, 28, 255));
     }
     auto swCanvas = keel::make_unique<guikit::sw::SwCanvas>(true);
     StartRenderPool();
     if (m_renderPoolRunning.load(keel::MemoryOrder::Acquire)) {
         swCanvas->SetParallelExecutor(&BarePlatformWindow::ParallelTileEntry, this, m_renderWorkerCount + 1u);
-        keel::bare::console_write("[GUIKIT-BARE] Active renderer: SwCanvas (Pure C++20 Software, SMP)\n");
+        keel::bare::console_write("[GUIKIT-BARE] Active renderer: SwCanvas (Pure C++20 Software, SMP on ");
     } else {
-        keel::bare::console_write("[GUIKIT-BARE] Active renderer: SwCanvas (Pure C++20 Software)\n");
+        keel::bare::console_write("[GUIKIT-BARE] Active renderer: SwCanvas (Pure C++20 Software on ");
     }
+    keel::bare::console_write(dispName);
+    keel::bare::console_write(")\n");
     return swCanvas;
 }
 
@@ -585,13 +627,13 @@ void BarePlatformWindow::SetCursor(CursorType cursor) noexcept {
         return;
     }
     m_activeCursor = cursor;
-    if (m_session && m_session->has_virtio_gpu()) {
+    if (m_display != nullptr && m_display->display_caps().has_hw_cursor) {
         keel::Array<keel::u32> curImg;
         curImg.resize(64u * 64u, 0u);
         keel::u32 hotX = 0u;
         keel::u32 hotY = 0u;
         BareWcPresenter::RasterizeCursorBgra64(m_activeCursor, curImg.data(), hotX, hotY, m_dpiScale);
-        m_session->virtio_gpu().set_cursor_image(
+        m_display->display_set_cursor_image(
             curImg.data(), hotX, hotY,
             keel::as<keel::u32>(m_workerPtrX),
             keel::as<keel::u32>(m_workerPtrY),
@@ -638,38 +680,41 @@ void BarePlatformWindow::UpdateDisplayMetrics(const keel::bare::FramebufferInfo&
 }
 
 void BarePlatformWindow::PollDisplayResize(Context& ui) {
-    if (!m_session || !m_session->has_virtio_gpu() || !m_session->virtio_gpu().has_display_event()) {
+    if (!m_session || !m_display) {
         return;
     }
     keel::u32 oldResId = 0u;
-    if (!m_session->poll_display_resize(m_virglActive, oldResId)) {
+    if (!m_session->poll_display_resize(m_gpu3dActive, oldResId)) {
         return;
     }
-    const auto& fb = m_session->framebuffer_info();
+    const auto& fb = m_display->display_fb_info();
     m_fbWidth = keel::as<keel::i32>(fb.width);
     m_fbHeight = keel::as<keel::i32>(fb.height);
     UpdateDisplayMetrics(fb);
     m_input.SetViewportSize(m_fbWidth, m_fbHeight);
     m_workerPtrX = keel::clamp(m_workerPtrX, 0, keel::max(0, m_fbWidth - 1));
     m_workerPtrY = keel::clamp(m_workerPtrY, 0, keel::max(0, m_fbHeight - 1));
-    m_presenter.Attach(fb, m_session->vram_wc());
+    m_presenter.AttachDisplay(*m_display);
     m_presenter.SetCursorScale(m_dpiScale);
-    m_presenter.SetHardwareCursorEnabled(true);
-    if (m_virglActive) {
-        keel::discard(m_virgl.resize_fbo0(oldResId, fb.width, fb.height));
-        m_virgl.make_current();
+    const bool useHwCur = m_display->display_caps().has_hw_cursor;
+    m_presenter.SetHardwareCursorEnabled(useHwCur);
+    if (m_gpu3dActive && m_gles3 != nullptr) {
+        keel::discard(m_gles3->resize_default_framebuffer(oldResId, fb.width, fb.height));
+        m_gles3->gles_make_current();
     }
-    keel::Array<keel::u32> curImg;
-    curImg.resize(64u * 64u, 0u);
-    keel::u32 hotX = 0u;
-    keel::u32 hotY = 0u;
-    BareWcPresenter::RasterizeCursorBgra64(m_activeCursor, curImg.data(), hotX, hotY, m_dpiScale);
-    m_session->virtio_gpu().set_cursor_image(
-        curImg.data(), hotX, hotY,
-        keel::as<keel::u32>(m_workerPtrX),
-        keel::as<keel::u32>(m_workerPtrY),
-        m_activeCursor != CursorType::Hidden
-    );
+    if (useHwCur) {
+        keel::Array<keel::u32> curImg;
+        curImg.resize(64u * 64u, 0u);
+        keel::u32 hotX = 0u;
+        keel::u32 hotY = 0u;
+        BareWcPresenter::RasterizeCursorBgra64(m_activeCursor, curImg.data(), hotX, hotY, m_dpiScale);
+        m_display->display_set_cursor_image(
+            curImg.data(), hotX, hotY,
+            keel::as<keel::u32>(m_workerPtrX),
+            keel::as<keel::u32>(m_workerPtrY),
+            m_activeCursor != CursorType::Hidden
+        );
+    }
     if (m_callbacks.onResize) {
         m_callbacks.onResize(m_fbWidth, m_fbHeight);
     }
@@ -764,8 +809,8 @@ bool BarePlatformWindow::PumpEvents(Context& ui, bool reactiveMode, keel::i32 sl
         }
 
         if (m_input.PointerMoved()) {
-            if (m_session && m_session->has_virtio_gpu()) {
-                m_session->virtio_gpu().move_cursor(
+            if (m_display != nullptr && m_display->display_caps().has_hw_cursor) {
+                m_display->display_move_cursor(
                     keel::as<keel::u32>(m_input.PointerX()),
                     keel::as<keel::u32>(m_input.PointerY()),
                     m_activeCursor != CursorType::Hidden
@@ -815,33 +860,7 @@ void BarePlatformWindow::PresentCpuFramebuffer(
     const keel::f32 pxPerDp = (m_boundUi != nullptr)
         ? m_boundUi->GetPixelsPerDp()
         : canvas.GetScale();
-    m_presenter.Present(pixels, width, height, stride, dirtyRects, fullRepaint, pxPerDp);
-    if (m_session && m_session->has_virtio_gpu()) {
-        auto& vgpu = m_session->virtio_gpu();
-        if (fullRepaint || dirtyRects.empty()) {
-            vgpu.flush_2d_full();
-        } else {
-            const keel::f32 scale = (pxPerDp > 0.01f) ? pxPerDp : 1.0f;
-            const keel::i32 maxW = keel::as<keel::i32>(width);
-            const keel::i32 maxH = keel::as<keel::i32>(height);
-            for (keel::usize i = 0u; i < dirtyRects.size(); ++i) {
-                const Rect& r = dirtyRects[i];
-                if (r.w <= 0.0f || r.h <= 0.0f) continue;
-                const keel::i32 x0 = keel::max(0, keel::floor_i32(r.x * scale) - 2);
-                const keel::i32 y0 = keel::max(0, keel::floor_i32(r.y * scale) - 2);
-                const keel::i32 x1 = keel::min(maxW, keel::ceil_i32(r.Right() * scale) + 2);
-                const keel::i32 y1 = keel::min(maxH, keel::ceil_i32(r.Bottom() * scale) + 2);
-                if (x1 > x0 && y1 > y0) {
-                    vgpu.flush_2d_rect(
-                        keel::as<keel::u32>(x0),
-                        keel::as<keel::u32>(y0),
-                        keel::as<keel::u32>(x1 - x0),
-                        keel::as<keel::u32>(y1 - y0)
-                    );
-                }
-            }
-        }
-    }
+    m_presenter.Present(pixels, width, height, stride, dirtyRects, fullRepaint, pxPerDp, m_vsync);
 }
 
 } // namespace guikit::bare

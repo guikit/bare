@@ -11,14 +11,14 @@
 #include "keel/bare/cpu.h"
 #include "keel/bare/sched.h"
 #include "keel/bare/system_session.h"
-#include "keel/bare/virgl_gles3.h"
+#include "keel/bare/gpu_hal.h"
 #include "keel/static_array.h"
 #include "keel/sync.h"
 
 namespace guikit::bare {
 
-/// Bare-metal `IPlatformWindow` backed by `keel::bare::SystemSession`, `BareWcPresenter`,
-/// `BareInputTranslator`, and `guikit::sw::SwCanvas`.
+/// Bare-metal `IPlatformWindow` backed by `keel::bare::SystemSession`, unified
+/// `DisplayDriver` / `GlEs3Driver` HAL, `BareWcPresenter`, and `BareInputTranslator`.
 class BarePlatformWindow final : public IPlatformWindow {
 public:
     explicit BarePlatformWindow(keel::bare::SystemSession* session = nullptr) noexcept;
@@ -53,7 +53,12 @@ public:
     [[nodiscard]] keel::f32 GetDisplayPixelsPerMm() const noexcept override { return m_pixelsPerMm; }
     [[nodiscard]] bool ShouldRenderFrame() const noexcept override { return !m_skipRenderThisStep; }
     [[nodiscard]] bool IsVsyncEnabled() const noexcept override { return m_vsync; }
-    void SetVsyncEnabled(bool enabled) noexcept override { m_vsync = enabled; }
+    void SetVsyncEnabled(bool enabled) noexcept override {
+        m_vsync = enabled;
+        if (m_gles3 != nullptr) {
+            m_gles3->gles_set_vsync(enabled);
+        }
+    }
     void SetCursor(CursorType cursor) noexcept override;
     void RequestClose() noexcept override;
     [[nodiscard]] keel::StringRef GetPlatformName() const noexcept override;
@@ -63,7 +68,15 @@ public:
     [[nodiscard]] BareInputTranslator& Input() noexcept { return m_input; }
     [[nodiscard]] const BareInputTranslator& Input() const noexcept { return m_input; }
     [[nodiscard]] keel::bare::SystemSession* Session() const noexcept { return m_session; }
-    [[nodiscard]] bool IsVirglActive() const noexcept { return m_virglActive; }
+    [[nodiscard]] keel::bare::DisplayDriver* GetDisplayDriver() const noexcept { return m_display; }
+    [[nodiscard]] keel::bare::GlEs3Driver* GetGlEs3Driver() const noexcept { return m_gles3; }
+    [[nodiscard]] bool IsGpu3dActive() const noexcept { return m_gpu3dActive; }
+    [[nodiscard]] bool IsVirglActive() const noexcept {
+        return m_gpu3dActive && m_gles3 != nullptr &&
+               m_gles3->backend_kind() == keel::bare::GpuBackendKind::VirtioGpu;
+    }
+    [[nodiscard]] keel::StringRef ActiveGpuBackendName() const noexcept;
+    [[nodiscard]] keel::ByteRef ActiveScanoutBytes() const noexcept;
     [[nodiscard]] keel::u64 GpuSwapCount() const noexcept { return m_gpuSwapCount; }
     [[nodiscard]] bool ReadbackGpuFrame() noexcept;
 
@@ -105,8 +118,9 @@ private:
     void PollDisplayResize(Context& ui);
 
     keel::bare::SystemSession* m_session{nullptr};
-    keel::bare::VirglGlEs3Context m_virgl{};
-    bool m_virglActive{false};
+    keel::bare::DisplayDriver* m_display{nullptr};
+    keel::bare::GlEs3Driver* m_gles3{nullptr};
+    bool m_gpu3dActive{false};
     keel::u64 m_gpuSwapCount{0u};
     Context* m_boundUi{nullptr};
     WindowHostCallbacks m_callbacks{};

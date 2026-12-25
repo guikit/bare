@@ -54,6 +54,7 @@ int main() {
     auto* session = guikit::bare::GetActiveSystemSession();
     if (!CheckPass(session != nullptr, "active SystemSession")) return 1;
     if (!CheckPass(session->has_framebuffer(), "framebuffer available")) return 1;
+    if (!CheckPass(session->display_driver() != nullptr, "DisplayDriver available")) return 1;
 
     const auto& fb = session->framebuffer_info();
     if (!CheckPass(fb.width >= 640u && fb.height >= 480u, "framebuffer resolution >= 640x480")) return 1;
@@ -236,28 +237,32 @@ void main() {
     ok = CheckPass(buttonClicked, "synthetic button click fired") && ok;
 
     auto* bareWin = static_cast<guikit::bare::BarePlatformWindow*>(app.GetPlatformWindow());
-    const bool usingGpu = (bareWin != nullptr && bareWin->IsVirglActive());
+    const bool usingGpu = (bareWin != nullptr && bareWin->IsGpu3dActive());
     if (bareWin) {
         if (usingGpu) {
-            const keel::u64 steadyCmds = cmds1 - cmds0;
-            const keel::u64 elapsedUs = (t1Ns >= t0Ns) ? ((t1Ns - t0Ns) / 1000ULL) : 0ULL;
-            char numBuf[32]{};
-            keel::bare::console_write("[GUIKIT-BARE] VirGL 4-frame telemetry: ctrl_cmds=");
-            keel::bare::console_write(keel::format_u64_to(steadyCmds, 10, false, keel::MutStringRef(numBuf, sizeof(numBuf))));
-            keel::bare::console_write(" elapsed_us=");
-            keel::bare::console_write(keel::format_u64_to(elapsedUs, 10, false, keel::MutStringRef(numBuf, sizeof(numBuf))));
-            keel::bare::console_write("\n");
-            ok = CheckPass(steadyCmds <= 12u, "VirGL steady frames batch into <= 3 ctrl_cmds/frame") && ok;
-            ok = CheckPass(bareWin->GpuSwapCount() >= 3u, "VirGL GPU swap count >= 3") && ok;
-            ok = CheckPass(bareWin->ReadbackGpuFrame(), "VirGL GPU scanout readback succeeded") && ok;
+            if (bareWin->IsVirglActive() && session->has_virtio_gpu()) {
+                const keel::u64 steadyCmds = cmds1 - cmds0;
+                const keel::u64 elapsedUs = (t1Ns >= t0Ns) ? ((t1Ns - t0Ns) / 1000ULL) : 0ULL;
+                char numBuf[32]{};
+                keel::bare::console_write("[GUIKIT-BARE] VirGL 4-frame telemetry: ctrl_cmds=");
+                keel::bare::console_write(keel::format_u64_to(steadyCmds, 10, false, keel::MutStringRef(numBuf, sizeof(numBuf))));
+                keel::bare::console_write(" elapsed_us=");
+                keel::bare::console_write(keel::format_u64_to(elapsedUs, 10, false, keel::MutStringRef(numBuf, sizeof(numBuf))));
+                keel::bare::console_write("\n");
+                ok = CheckPass(steadyCmds <= 12u, "VirGL steady frames batch into <= 3 ctrl_cmds/frame") && ok;
+            }
+            ok = CheckPass(bareWin->GpuSwapCount() >= 3u, "GPU swap count >= 3") && ok;
+            ok = CheckPass(bareWin->ReadbackGpuFrame(), "GPU scanout readback succeeded") && ok;
         } else {
             ok = CheckPass(bareWin->Presenter().PresentCount() >= 3u, "presenter frame count >= 3") && ok;
             ok = CheckPass(bareWin->Presenter().PixelsFlushed() > 0u, "presenter pixels flushed > 0") && ok;
         }
     }
 
-    // Verify WC VRAM actually contains non-zero rendered bytes (sample evenly across screen)
-    const keel::ByteRef vramBytes = session->vram_wc();
+    // Verify active scanout buffer actually contains non-zero rendered bytes (sample evenly across screen)
+    const keel::ByteRef vramBytes = bareWin
+        ? bareWin->ActiveScanoutBytes()
+        : keel::ByteRef(session->vram_wc().data(), session->vram_wc().size());
     const keel::usize wordCount = vramBytes.size() / 4u;
     const auto* vram32 = reinterpret_cast<const keel::u32*>(vramBytes.data());
     keel::u32 sampleFirst = (wordCount > 0u) ? vram32[0] : 0u;

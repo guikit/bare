@@ -5,7 +5,7 @@
 #include "guikit/input/input_types.hpp"
 #include "keel/array.h"
 #include "keel/atomic.h"
-#include "keel/bare/framebuffer.h"
+#include "keel/bare/gpu_hal.h"
 #include "keel/core.h"
 #include "keel/ref.h"
 #include "keel/static_array.h"
@@ -26,7 +26,14 @@ public:
 
     /// Configures target framebuffer metadata and WC VRAM mapping.
     void Attach(const keel::bare::FramebufferInfo& fbInfo, keel::MutByteRef vramWc) noexcept;
+    /// Attaches a unified `keel::bare::DisplayDriver` (supports single- and multi-buffer flip/flush).
+    void AttachDisplay(keel::bare::DisplayDriver& display) noexcept;
     void Detach() noexcept;
+
+    [[nodiscard]] keel::bare::DisplayDriver* AttachedDisplay() const noexcept {
+        keel::LockGuard<keel::Mutex> guard(m_lock);
+        return m_display;
+    }
 
     [[nodiscard]] bool IsAttached() const noexcept {
         keel::LockGuard<keel::Mutex> guard(m_lock);
@@ -48,7 +55,8 @@ public:
         keel::u32 srcStride,
         keel::ArrayRef<Rect> dirtyRects,
         bool fullRepaint,
-        keel::f32 dirtyRectScale = 1.0f
+        keel::f32 dirtyRectScale = 1.0f,
+        bool waitVsync = true
     ) noexcept;
 
     /// Updates cursor position/shape/visibility and immediately repaints ONLY old + new cursor rects
@@ -113,6 +121,10 @@ public:
         keel::LockGuard<keel::Mutex> guard(m_lock);
         return m_presentCount;
     }
+    [[nodiscard]] keel::u64 FlipCount() const noexcept {
+        keel::LockGuard<keel::Mutex> guard(m_lock);
+        return m_flipCount;
+    }
     [[nodiscard]] keel::u64 CursorFlushCount() const noexcept {
         keel::LockGuard<keel::Mutex> guard(m_lock);
         return m_cursorFlushCount;
@@ -133,10 +145,13 @@ private:
     };
 
     [[nodiscard]] bool IsAttachedLocked() const noexcept {
+        if (m_display != nullptr) {
+            return m_display->display_fb_info().is_valid() && !m_display->display_scanout_bytes().empty();
+        }
         return m_fb.is_valid() && !m_vram.empty();
     }
     [[nodiscard]] IntRect CursorBoundsLocked(keel::i32 x, keel::i32 y, CursorType type) const noexcept;
-    void FlushRectLocked(IntRect rect) noexcept;
+    void FlushRectLocked(IntRect rect, bool notifyDisplay = false) noexcept;
     void UpdateCursorLocked(keel::i32 x, keel::i32 y, CursorType cursor, bool visible) noexcept;
 
     [[nodiscard]] static constexpr keel::u64 PackCursorPos(keel::i32 x, keel::i32 y) noexcept {
@@ -151,6 +166,7 @@ private:
     }
 
     mutable keel::Mutex m_lock{};
+    keel::bare::DisplayDriver* m_display{nullptr};
     keel::bare::FramebufferInfo m_fb{};
     keel::MutByteRef m_vram{};
     keel::Array<keel::u32> m_stagingRow;
@@ -173,6 +189,7 @@ private:
     IntRect m_lastDrawnCursorRect{};
 
     keel::u64 m_presentCount{0u};
+    keel::u64 m_flipCount{0u};
     keel::u64 m_cursorFlushCount{0u};
     keel::u64 m_pixelsFlushed{0u};
 };
