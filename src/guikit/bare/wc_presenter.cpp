@@ -374,7 +374,7 @@ void BareWcPresenter::FlushRectLocked(IntRect rect) noexcept {
         m_stagingRow.resize(spanPx + 4u, 0u);
     }
 
-    const bool drawCur = m_cursorVisible && (m_cursorType != CursorType::Hidden);
+    const bool drawCur = !m_hwCursorEnabled && m_cursorVisible && (m_cursorType != CursorType::Hidden);
     const CursorSample curM = GetCursorMetrics(m_cursorType);
     const keel::i32 curX0 = m_cursorX - curM.hotX;
     const keel::i32 curY0 = m_cursorY - curM.hotY;
@@ -463,7 +463,7 @@ void BareWcPresenter::Present(
         m_cursorY = keel::clamp(UnpackCursorY(packed), 0, keel::as<keel::i32>(m_fb.height) - 1);
     }
 
-    const IntRect newCurRect = m_cursorVisible ? CursorBoundsLocked(m_cursorX, m_cursorY, m_cursorType) : IntRect{};
+    const IntRect newCurRect = (!m_hwCursorEnabled && m_cursorVisible) ? CursorBoundsLocked(m_cursorX, m_cursorY, m_cursorType) : IntRect{};
 
     if (fullRepaint || dirtyRects.empty()) {
         const IntRect fullRect{0, 0, keel::as<keel::i32>(copyW), keel::as<keel::i32>(copyH)};
@@ -553,7 +553,7 @@ void BareWcPresenter::UpdateCursorLocked(keel::i32 x, keel::i32 y, CursorType cu
     m_cursorType = cursor;
     m_cursorVisible = visible;
 
-    if (!m_hasFrontSurface || m_frontW == 0u || m_frontH == 0u) {
+    if (m_hwCursorEnabled || !m_hasFrontSurface || m_frontW == 0u || m_frontH == 0u) {
         return;
     }
 
@@ -582,10 +582,65 @@ void BareWcPresenter::UpdateCursor(keel::i32 x, keel::i32 y, CursorType cursor, 
     UpdateCursorLocked(x, y, cursor, visible);
 }
 
+void BareWcPresenter::SetHardwareCursorEnabled(bool enabled) noexcept {
+    keel::LockGuard<keel::Mutex> guard(m_lock);
+    if (m_hwCursorEnabled == enabled) {
+        return;
+    }
+    const IntRect oldRect = (!m_hwCursorEnabled && m_hasDrawnCursor) ? m_lastDrawnCursorRect : IntRect{};
+    m_hwCursorEnabled = enabled;
+    m_hasDrawnCursor = false;
+    m_lastDrawnCursorRect = {};
+    if (enabled && !oldRect.Empty()) {
+        FlushRectLocked(oldRect);
+    }
+}
+
+void BareWcPresenter::RasterizeCursorBgra64(
+    CursorType type,
+    keel::u32* outBgra64x64,
+    keel::u32& outHotX,
+    keel::u32& outHotY
+) noexcept {
+    outHotX = 0u;
+    outHotY = 0u;
+    if (!outBgra64x64) return;
+    keel::mem_zero(outBgra64x64, 64u * 64u * sizeof(keel::u32));
+    if (type == CursorType::Hidden) return;
+
+    const CursorSample m = GetCursorMetrics(type);
+    outHotX = keel::as<keel::u32>(keel::max(0, m.hotX));
+    outHotY = keel::as<keel::u32>(keel::max(0, m.hotY));
+    constexpr keel::u32 kOutlineBgra = 0xFF0C0E12u;
+    constexpr keel::u32 kFillBgra = 0xFFFCFCFFu;
+    for (keel::i32 y = 0; y < m.h && y < 64; ++y) {
+        for (keel::i32 x = 0; x < m.w && x < 64; ++x) {
+            const CursorPixel cp = SampleCursorMask(type, x, y);
+            if (cp == CursorPixel::Outline) {
+                outBgra64x64[keel::as<keel::usize>(y) * 64u + keel::as<keel::usize>(x)] = kOutlineBgra;
+            } else if (cp == CursorPixel::Fill) {
+                outBgra64x64[keel::as<keel::usize>(y) * 64u + keel::as<keel::usize>(x)] = kFillBgra;
+            }
+        }
+    }
+}
+
 void BareWcPresenter::MoveCursor(keel::i32 x, keel::i32 y) noexcept {
     m_desiredCursorPacked.store(PackCursorPos(x, y), keel::MemoryOrder::Release);
     m_cursorMovePending.store(true, keel::MemoryOrder::Release);
     if (!m_lock.try_lock()) {
+        return;
+    }
+    if (m_hwCursorEnabled) {
+        keel::discard(m_cursorMovePending.exchange(false, keel::MemoryOrder::AcqRel));
+        const keel::u64 packed = m_desiredCursorPacked.load(keel::MemoryOrder::Acquire);
+        m_cursorX = IsAttachedLocked()
+            ? keel::clamp(UnpackCursorX(packed), 0, keel::as<keel::i32>(m_fb.width) - 1)
+            : UnpackCursorX(packed);
+        m_cursorY = IsAttachedLocked()
+            ? keel::clamp(UnpackCursorY(packed), 0, keel::as<keel::i32>(m_fb.height) - 1)
+            : UnpackCursorY(packed);
+        m_lock.unlock();
         return;
     }
     keel::discard(m_cursorMovePending.exchange(false, keel::MemoryOrder::AcqRel));

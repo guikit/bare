@@ -51,6 +51,14 @@ if (NOT TARGET guikit::sw)
     endif()
 endif()
 
+if (NOT TARGET guikit::gl)
+    if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../gl/CMakeLists.txt")
+        add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../gl" "${CMAKE_CURRENT_BINARY_DIR}/gl" EXCLUDE_FROM_ALL)
+    else()
+        find_package(guikit_gl REQUIRED)
+    endif()
+endif()
+
 set(GUIKIT_BARE_SOURCES
     src/guikit/bare/input_keymap.cpp
     src/guikit/bare/wc_presenter.cpp
@@ -73,7 +81,7 @@ target_include_directories(guikit_bare
         $<INSTALL_INTERFACE:include>
 )
 target_compile_definitions(guikit_bare PRIVATE GUIKIT_BARE_BUILDING_LIBRARY=1)
-target_link_libraries(guikit_bare PUBLIC guikit::core guikit::sw keel::bare)
+target_link_libraries(guikit_bare PUBLIC guikit::core guikit::sw guikit::gl keel::bare)
 
 set(_BARE_STANDALONE_HEADERS ${GUIKIT_BARE_BUILD_TESTS})
 if (KEEL_BARE_FREESTANDING OR KEEL_FREESTANDING OR CMAKE_SYSTEM_NAME STREQUAL "Generic")

@@ -9,8 +9,10 @@
 #include "guikit/layout/row.hpp"
 #include "keel/bare/arch.h"
 #include "keel/math.h"
+#include "keel/number.h"
 #include "keel/static_array.h"
 #include "keel/string.h"
+#include "keel/time.h"
 
 #if defined(KEEL_FREESTANDING)
 
@@ -117,8 +119,29 @@ int main() {
                 const guikit::Rect lutRect{bounds.x, bounds.y, bounds.w * 0.48f, bounds.h};
                 const guikit::Rect scRect{bounds.x + bounds.w * 0.52f, bounds.y, bounds.w * 0.48f, bounds.h};
 
+                static constexpr keel::StringRef kSelftestPolarFrag = R"(
+#ifdef GL_ES
+precision highp float;
+#endif
+varying vec2 v_uv;
+uniform vec4 u_PlotRect;
+uniform sampler2D u_DataTex;
+uniform sampler2D u_LutTex;
+void main() {
+    vec2 p = (v_uv - 0.5) * 2.0;
+    float r = clamp(length(p), 0.0, 1.0);
+    float ang = mod(atan(p.x, p.y) + 6.2831853, 6.2831853) / 6.2831853;
+    float d = texture2D(u_DataTex, vec2(r, ang)).r;
+    vec4 c = texture2D(u_LutTex, vec2(d, 0.5));
+    gl_FragColor = vec4(c.rgb, 1.0);
+}
+)";
                 guikit::GpuShaderPassDesc pass{};
                 pass.widgetId = 0x101u;
+                pass.shader = {
+                    .shaderId = "selftest.polar.v1",
+                    .glslEs2 = kSelftestPolarFrag
+                };
                 pass.plotRect = lutRect;
                 pass.clipRect = lutRect;
                 pass.bgColor = guikit::Color(16, 20, 28, 255);
@@ -151,33 +174,55 @@ int main() {
 
     if (!CheckPass(app.Initialize(), "MainWindow Initialize()")) return 1;
 
-    // Frame 1: initial layout solve; Frame 2: populates btnRes.rect from solved layout
+    // Warm-up frames (initialize shaders, glyph atlas, and all 3 VirGL VBO ring slots)
     keel::discard(app.StepFrame());
+    keel::discard(app.StepFrame());
+    keel::discard(app.StepFrame());
+    const keel::u64 cmds0 = session->has_virtio_gpu() ? session->virtio_gpu().ctrl_cmd_count() : 0u;
+    const keel::u64 t0Ns = keel::monotonic_ns();
+    // Steady frame 1: populates btnRes.rect from solved layout
     keel::discard(app.StepFrame());
     if (!CheckPass(buttonRect.w > 0.0f && buttonRect.h > 0.0f, "button layout rect resolved")) return 1;
 
-    // Frame 3: inject pointer hover + left down between frames
+    // Steady frame 2: inject pointer hover + left down between frames
     const guikit::Vec2 center{buttonRect.x + buttonRect.w * 0.5f, buttonRect.y + buttonRect.h * 0.5f};
     app.GetUi().OnMouseMove(center);
     app.GetUi().OnMouseDown(guikit::MouseButton::Left);
     keel::discard(app.StepFrame());
-    // Frame 4: inject pointer left up between frames (triggers click on frame 4)
+    // Steady frame 3: inject pointer left up between frames (triggers click)
     app.GetUi().OnMouseUp(guikit::MouseButton::Left);
     keel::discard(app.StepFrame());
-    // Frame 5: move software cursor without breaking frame state
+    // Steady frame 4: move software cursor without breaking frame state
     if (auto* bareWin = static_cast<guikit::bare::BarePlatformWindow*>(app.GetPlatformWindow())) {
         bareWin->Presenter().UpdateCursor(200, 200, guikit::CursorType::Pointer, true);
     }
     keel::discard(app.StepFrame());
+    const keel::u64 cmds1 = session->has_virtio_gpu() ? session->virtio_gpu().ctrl_cmd_count() : 0u;
+    const keel::u64 t1Ns = keel::monotonic_ns();
     app.Close();
 
     bool ok = true;
     ok = CheckPass(buttonClicked, "synthetic button click fired") && ok;
 
     auto* bareWin = static_cast<guikit::bare::BarePlatformWindow*>(app.GetPlatformWindow());
+    const bool usingGpu = (bareWin != nullptr && bareWin->IsVirglActive());
     if (bareWin) {
-        ok = CheckPass(bareWin->Presenter().PresentCount() >= 3u, "presenter frame count >= 3") && ok;
-        ok = CheckPass(bareWin->Presenter().PixelsFlushed() > 0u, "presenter pixels flushed > 0") && ok;
+        if (usingGpu) {
+            const keel::u64 steadyCmds = cmds1 - cmds0;
+            const keel::u64 elapsedUs = (t1Ns >= t0Ns) ? ((t1Ns - t0Ns) / 1000ULL) : 0ULL;
+            char numBuf[32]{};
+            keel::bare::console_write("[GUIKIT-BARE] VirGL 4-frame telemetry: ctrl_cmds=");
+            keel::bare::console_write(keel::format_u64_to(steadyCmds, 10, false, keel::MutStringRef(numBuf, sizeof(numBuf))));
+            keel::bare::console_write(" elapsed_us=");
+            keel::bare::console_write(keel::format_u64_to(elapsedUs, 10, false, keel::MutStringRef(numBuf, sizeof(numBuf))));
+            keel::bare::console_write("\n");
+            ok = CheckPass(steadyCmds <= 12u, "VirGL steady frames batch into <= 3 ctrl_cmds/frame") && ok;
+            ok = CheckPass(bareWin->GpuSwapCount() >= 3u, "VirGL GPU swap count >= 3") && ok;
+            ok = CheckPass(bareWin->ReadbackGpuFrame(), "VirGL GPU scanout readback succeeded") && ok;
+        } else {
+            ok = CheckPass(bareWin->Presenter().PresentCount() >= 3u, "presenter frame count >= 3") && ok;
+            ok = CheckPass(bareWin->Presenter().PixelsFlushed() > 0u, "presenter pixels flushed > 0") && ok;
+        }
     }
 
     // Verify WC VRAM actually contains non-zero rendered bytes (sample evenly across screen)
@@ -195,6 +240,27 @@ int main() {
     }
     ok = CheckPass(hasNonZero, "VRAM contains non-zero pixels") && ok;
     ok = CheckPass(hasVariation, "VRAM contains varied UI content") && ok;
+
+    // Verify multi-flush VBO preservation: both top UI band (Flush #1 before GPU shader pass)
+    // and lower UI/canvas band must contain varied non-background pixels.
+    auto bandHasVariation = [&](keel::u32 yStart, keel::u32 yEnd) noexcept -> bool {
+        const keel::u32 hClamped = (yEnd <= fb.height) ? yEnd : fb.height;
+        if (yStart >= hClamped || fb.width == 0u) return false;
+        const keel::usize pitchPx = keel::as<keel::usize>(fb.pitch_bytes) / 4u;
+        const keel::u32 firstPx = vram32[keel::as<keel::usize>(yStart) * pitchPx];
+        for (keel::u32 y = yStart; y < hClamped; y += 2u) {
+            const keel::usize rowOff = keel::as<keel::usize>(y) * pitchPx;
+            for (keel::u32 x = 0u; x < fb.width; x += 2u) {
+                if (rowOff + keel::as<keel::usize>(x) < wordCount &&
+                    vram32[rowOff + keel::as<keel::usize>(x)] != firstPx) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    ok = CheckPass(bandHasVariation(24u, 96u), "top UI band preserved across multi-flush") && ok;
+    ok = CheckPass(bandHasVariation(140u, 320u), "lower UI/canvas band contains varied content") && ok;
 
     if (!ok) {
         keel::bare::console_write("[GUIKIT-BARE] UI SELFTEST FAILED\n");

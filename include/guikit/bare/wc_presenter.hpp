@@ -55,6 +55,21 @@ public:
     /// from the committed RAM front surface when no full UI frame occurred.
     void UpdateCursor(keel::i32 x, keel::i32 y, CursorType cursor, bool visible = true) noexcept;
 
+    /// Enables or disables software cursor compositing (disable when using a hardware cursor plane).
+    void SetHardwareCursorEnabled(bool enabled) noexcept;
+    [[nodiscard]] bool IsHardwareCursorEnabled() const noexcept {
+        keel::LockGuard<keel::Mutex> guard(m_lock);
+        return m_hwCursorEnabled;
+    }
+
+    /// Rasterizes a built-in outlined cursor shape into a 64x64 BGRA8888 buffer (for VirtIO-GPU cursorq).
+    static void RasterizeCursorBgra64(
+        CursorType type,
+        keel::u32* outBgra64x64,
+        keel::u32& outHotX,
+        keel::u32& outHotY
+    ) noexcept;
+
     /// Moves the software cursor while preserving its active shape and visibility.
     void MoveCursor(keel::i32 x, keel::i32 y) noexcept;
 
@@ -147,6 +162,7 @@ private:
     keel::Atomic<bool> m_cursorMovePending{false};
     CursorType m_cursorType{CursorType::Default};
     bool m_cursorVisible{true};
+    bool m_hwCursorEnabled{false};
 
     bool m_hasDrawnCursor{false};
     IntRect m_lastDrawnCursorRect{};

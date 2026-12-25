@@ -4,6 +4,7 @@
 
 #include "guikit/bare.hpp"
 #include "guikit/context.hpp"
+#include "guikit/gl.hpp"
 #include "guikit/sw.hpp"
 #include "keel/bare/arch.h"
 #include "keel/math.h"
@@ -49,8 +50,39 @@ bool BarePlatformWindow::Create(const PlatformWindowDesc& desc, Context& ui, Win
     m_queueHead = 0u;
     m_queueCount = 0u;
 
-    m_presenter.UpdateCursor(m_input.PointerX(), m_input.PointerY(), m_activeCursor, true);
-    m_presenter.Clear(ui.GetThemePalette().background);
+    m_virglActive = false;
+    m_gpuSwapCount = 0u;
+    if (m_session && m_session->has_virtio_gpu() &&
+        m_session->virtio_gpu().has_virgl() && m_session->pages() != nullptr) {
+        if (m_virgl.init(*m_session->pages(), m_session->virtio_gpu()).is_ok()) {
+            m_virgl.make_current();
+            m_virglActive = true;
+        }
+    }
+
+    const bool useHwCursor = (m_session != nullptr && m_session->has_virtio_gpu());
+    m_presenter.SetHardwareCursorEnabled(useHwCursor);
+    if (!m_virglActive) {
+        m_presenter.Clear(ui.GetThemePalette().background);
+    }
+    if (useHwCursor) {
+        keel::Array<keel::u32> curImg;
+        curImg.resize(64u * 64u, 0u);
+        keel::u32 hotX = 0u;
+        keel::u32 hotY = 0u;
+        BareWcPresenter::RasterizeCursorBgra64(m_activeCursor, curImg.data(), hotX, hotY);
+        m_session->virtio_gpu().set_cursor_image(
+            curImg.data(), hotX, hotY,
+            keel::as<keel::u32>(m_input.PointerX()),
+            keel::as<keel::u32>(m_input.PointerY()),
+            m_activeCursor != CursorType::Hidden
+        );
+        if (!m_virglActive) {
+            m_session->virtio_gpu().flush_2d_full();
+        }
+    } else {
+        m_presenter.UpdateCursor(m_input.PointerX(), m_input.PointerY(), m_activeCursor, true);
+    }
     m_lastHotplugNs = keel::monotonic_ns();
 
     ui.SetClipboardCallbacks(
@@ -84,11 +116,42 @@ bool BarePlatformWindow::Create(const PlatformWindowDesc& desc, Context& ui, Win
 }
 
 void BarePlatformWindow::Destroy() noexcept {
+    StopRenderPool();
     StopInputWorker();
+    if (m_virglActive) {
+        m_virgl.shutdown();
+        m_virglActive = false;
+    }
     m_presenter.Detach();
     m_boundUi = nullptr;
     m_callbacks = {};
     m_clipboard.clear();
+}
+
+bool BarePlatformWindow::MakeContextCurrent() noexcept {
+    if (m_virglActive) {
+        m_virgl.make_current();
+    }
+    return true;
+}
+
+void BarePlatformWindow::SwapBuffers() noexcept {
+    if (m_virglActive) {
+        m_virgl.swap_buffers();
+        ++m_gpuSwapCount;
+    }
+}
+
+GlProcAddressFn BarePlatformWindow::GetGlProcAddressFn() const noexcept {
+    return m_virglActive ? keel::bare::VirglGlEs3Context::get_proc_address_fn() : nullptr;
+}
+
+bool BarePlatformWindow::ReadbackGpuFrame() noexcept {
+    if (!m_virglActive || !m_session || !m_session->has_virtio_gpu()) {
+        return false;
+    }
+    m_virgl.flush();
+    return m_session->virtio_gpu().readback_scanout_to_dma(m_virgl.ctx_id()).is_ok();
 }
 
 void BarePlatformWindow::InputWorkerEntry(void* arg) noexcept {
@@ -103,6 +166,157 @@ void BarePlatformWindow::StopInputWorker() noexcept {
         keel::discard(keel::bare::sched_join_thread(m_workerHandle));
         m_workerHandle = 0u;
         m_workerRunning.store(false, keel::MemoryOrder::Release);
+    }
+}
+
+void BarePlatformWindow::RenderWorkerEntry(void* arg) noexcept {
+    if (arg != nullptr) {
+        static_cast<BarePlatformWindow*>(arg)->RenderWorkerLoop();
+    }
+}
+
+void BarePlatformWindow::ParallelTileEntry(
+    keel::u32 tileCount,
+    void* userCtx,
+    TileBodyFn tileBody,
+    void* bodyCtx
+) noexcept {
+    if (tileBody == nullptr || tileCount == 0u) return;
+    if (userCtx == nullptr) {
+        for (keel::u32 i = 0u; i < tileCount; ++i) {
+            tileBody(i, bodyCtx);
+        }
+        return;
+    }
+    static_cast<BarePlatformWindow*>(userCtx)->DispatchParallelTiles(tileCount, tileBody, bodyCtx);
+}
+
+void BarePlatformWindow::StartRenderPool() noexcept {
+    if (m_renderPoolRunning.load(keel::MemoryOrder::Acquire)) return;
+    if (m_session == nullptr || !keel::bare::sched_is_active()) return;
+    const keel::u32 cpus = keel::bare::online_cpu_count();
+    if (cpus <= 1u) return;
+
+    const keel::u32 targetWorkers = keel::min<keel::u32>(cpus - 1u, keel::as<keel::u32>(kMaxRenderWorkers));
+    m_renderStop = false;
+    m_renderEpoch = 0u;
+    m_renderPendingWorkers = 0u;
+    m_renderWorkerCount = 0u;
+
+    for (keel::u32 i = 0u; i < targetWorkers; ++i) {
+        keel::bare::SchedThreadOptions opts{};
+        opts.name = "guikit_sw_tile";
+        opts.stack_pages = 32u;
+        opts.priority = keel::bare::SchedPriority::Normal;
+        const auto spawnRes = keel::bare::sched_spawn_thread_ex(&BarePlatformWindow::RenderWorkerEntry, this, opts);
+        if (spawnRes.is_ok()) {
+            m_renderWorkerHandles[m_renderWorkerCount++] = spawnRes.value();
+        }
+    }
+    if (m_renderWorkerCount > 0u) {
+        m_renderPoolRunning.store(true, keel::MemoryOrder::Release);
+    }
+}
+
+void BarePlatformWindow::StopRenderPool() noexcept {
+    if (m_renderWorkerCount == 0u) return;
+    {
+        keel::LockGuard<keel::Mutex> lock(m_renderLock);
+        m_renderStop = true;
+        m_renderPoolRunning.store(false, keel::MemoryOrder::Release);
+        m_renderWorkCv.notify_all();
+    }
+    for (keel::u32 i = 0u; i < m_renderWorkerCount; ++i) {
+        keel::discard(keel::bare::sched_join_thread(m_renderWorkerHandles[i]));
+        m_renderWorkerHandles[i] = 0u;
+    }
+    m_renderWorkerCount = 0u;
+    m_renderStop = false;
+}
+
+void BarePlatformWindow::RenderWorkerLoop() noexcept {
+    keel::u64 seenEpoch = 0u;
+    for (;;) {
+        keel::u32 tileCount = 0u;
+        TileBodyFn tileBody = nullptr;
+        void* bodyCtx = nullptr;
+        {
+            keel::UniqueLock<keel::Mutex> lock(m_renderLock);
+            m_renderWorkCv.wait(lock, [&]() noexcept {
+                return m_renderStop || m_renderEpoch != seenEpoch;
+            });
+            if (m_renderStop) {
+                break;
+            }
+            seenEpoch = m_renderEpoch;
+            tileCount = m_renderTileCount;
+            tileBody = m_renderTileBody;
+            bodyCtx = m_renderBodyCtx;
+        }
+
+        if (tileBody != nullptr) {
+            for (;;) {
+                const keel::u32 idx = m_renderNextTile.fetch_add(1u, keel::MemoryOrder::AcqRel);
+                if (idx >= tileCount) break;
+                tileBody(idx, bodyCtx);
+            }
+        }
+
+        {
+            keel::LockGuard<keel::Mutex> lock(m_renderLock);
+            if (m_renderPendingWorkers > 0u) {
+                --m_renderPendingWorkers;
+            }
+            if (m_renderPendingWorkers == 0u) {
+                m_renderDoneCv.notify_one();
+            }
+        }
+    }
+}
+
+void BarePlatformWindow::DispatchParallelTiles(
+    keel::u32 tileCount,
+    TileBodyFn tileBody,
+    void* bodyCtx
+) noexcept {
+    if (!m_renderPoolRunning.load(keel::MemoryOrder::Acquire) || tileCount <= 1u) {
+        for (keel::u32 i = 0u; i < tileCount; ++i) {
+            tileBody(i, bodyCtx);
+        }
+        return;
+    }
+
+    {
+        keel::LockGuard<keel::Mutex> lock(m_renderLock);
+        if (m_renderStop || m_renderWorkerCount == 0u) {
+            for (keel::u32 i = 0u; i < tileCount; ++i) {
+                tileBody(i, bodyCtx);
+            }
+            return;
+        }
+        m_renderTileCount = tileCount;
+        m_renderTileBody = tileBody;
+        m_renderBodyCtx = bodyCtx;
+        m_renderNextTile.store(0u, keel::MemoryOrder::Release);
+        m_renderPendingWorkers = m_renderWorkerCount;
+        ++m_renderEpoch;
+        m_renderWorkCv.notify_all();
+    }
+
+    // Calling UI thread participates in work stealing alongside background workers.
+    for (;;) {
+        const keel::u32 idx = m_renderNextTile.fetch_add(1u, keel::MemoryOrder::AcqRel);
+        if (idx >= tileCount) break;
+        tileBody(idx, bodyCtx);
+    }
+
+    {
+        keel::UniqueLock<keel::Mutex> lock(m_renderLock);
+        m_renderDoneCv.wait(lock, [&]() noexcept {
+            return m_renderPendingWorkers == 0u;
+        });
+        m_renderTileBody = nullptr;
+        m_renderBodyCtx = nullptr;
     }
 }
 
@@ -206,7 +420,15 @@ void BarePlatformWindow::InputWorkerLoop() noexcept {
                 if (nx != m_workerPtrX || ny != m_workerPtrY) {
                     m_workerPtrX = nx;
                     m_workerPtrY = ny;
-                    m_presenter.MoveCursor(nx, ny);
+                    if (m_session->has_virtio_gpu()) {
+                        m_session->virtio_gpu().move_cursor(
+                            keel::as<keel::u32>(nx),
+                            keel::as<keel::u32>(ny),
+                            m_activeCursor != CursorType::Hidden
+                        );
+                    } else {
+                        m_presenter.MoveCursor(nx, ny);
+                    }
                 }
             }
 
@@ -327,7 +549,30 @@ bool BarePlatformWindow::DrainQueuedEvents(Context& ui) {
 }
 
 keel::UniquePtr<ICanvas> BarePlatformWindow::CreateDefaultCanvas() {
-    return guikit::sw::CreateSwCanvas(true);
+    if (m_virglActive) {
+        m_virgl.make_current();
+        if (auto glCanvas = guikit::gl::CreateGlEs3Canvas(
+                keel::bare::VirglGlEs3Context::get_proc_address_fn(), true)) {
+            keel::bare::console_write("[GUIKIT-BARE] Active renderer: OpenGL ES 3.0 (VirtIO-GPU VirGL 3D)\n");
+            return glCanvas;
+        }
+        keel::bare::console_write("[GUIKIT-BARE] VirGL GLES3 canvas init failed; falling back to SwCanvas\n");
+        m_virgl.shutdown();
+        m_virglActive = false;
+        m_presenter.Clear(m_boundUi ? m_boundUi->GetThemePalette().background : Color(16, 20, 28, 255));
+        if (m_session && m_session->has_virtio_gpu()) {
+            m_session->virtio_gpu().flush_2d_full();
+        }
+    }
+    auto swCanvas = keel::make_unique<guikit::sw::SwCanvas>(true);
+    StartRenderPool();
+    if (m_renderPoolRunning.load(keel::MemoryOrder::Acquire)) {
+        swCanvas->SetParallelExecutor(&BarePlatformWindow::ParallelTileEntry, this, m_renderWorkerCount + 1u);
+        keel::bare::console_write("[GUIKIT-BARE] Active renderer: SwCanvas (Pure C++20 Software, SMP)\n");
+    } else {
+        keel::bare::console_write("[GUIKIT-BARE] Active renderer: SwCanvas (Pure C++20 Software)\n");
+    }
+    return swCanvas;
 }
 
 void BarePlatformWindow::SetCursor(CursorType cursor) noexcept {
@@ -335,7 +580,21 @@ void BarePlatformWindow::SetCursor(CursorType cursor) noexcept {
         return;
     }
     m_activeCursor = cursor;
-    m_presenter.SetCursorShape(m_activeCursor, cursor != CursorType::Hidden);
+    if (m_session && m_session->has_virtio_gpu()) {
+        keel::Array<keel::u32> curImg;
+        curImg.resize(64u * 64u, 0u);
+        keel::u32 hotX = 0u;
+        keel::u32 hotY = 0u;
+        BareWcPresenter::RasterizeCursorBgra64(m_activeCursor, curImg.data(), hotX, hotY);
+        m_session->virtio_gpu().set_cursor_image(
+            curImg.data(), hotX, hotY,
+            keel::as<keel::u32>(m_workerPtrX),
+            keel::as<keel::u32>(m_workerPtrY),
+            cursor != CursorType::Hidden
+        );
+    } else {
+        m_presenter.SetCursorShape(m_activeCursor, cursor != CursorType::Hidden);
+    }
 }
 
 void BarePlatformWindow::RequestClose() noexcept {
@@ -447,7 +706,15 @@ bool BarePlatformWindow::PumpEvents(Context& ui, bool reactiveMode, keel::i32 sl
         }
 
         if (m_input.PointerMoved()) {
-            m_presenter.MoveCursor(m_input.PointerX(), m_input.PointerY());
+            if (m_session && m_session->has_virtio_gpu()) {
+                m_session->virtio_gpu().move_cursor(
+                    keel::as<keel::u32>(m_input.PointerX()),
+                    keel::as<keel::u32>(m_input.PointerY()),
+                    m_activeCursor != CursorType::Hidden
+                );
+            } else {
+                m_presenter.MoveCursor(m_input.PointerX(), m_input.PointerY());
+            }
         }
         return anyEvent;
     };
@@ -491,6 +758,32 @@ void BarePlatformWindow::PresentCpuFramebuffer(
         ? m_boundUi->GetPixelsPerDp()
         : canvas.GetScale();
     m_presenter.Present(pixels, width, height, stride, dirtyRects, fullRepaint, pxPerDp);
+    if (m_session && m_session->has_virtio_gpu()) {
+        auto& vgpu = m_session->virtio_gpu();
+        if (fullRepaint || dirtyRects.empty()) {
+            vgpu.flush_2d_full();
+        } else {
+            const keel::f32 scale = (pxPerDp > 0.01f) ? pxPerDp : 1.0f;
+            const keel::i32 maxW = keel::as<keel::i32>(width);
+            const keel::i32 maxH = keel::as<keel::i32>(height);
+            for (keel::usize i = 0u; i < dirtyRects.size(); ++i) {
+                const Rect& r = dirtyRects[i];
+                if (r.w <= 0.0f || r.h <= 0.0f) continue;
+                const keel::i32 x0 = keel::max(0, keel::floor_i32(r.x * scale) - 2);
+                const keel::i32 y0 = keel::max(0, keel::floor_i32(r.y * scale) - 2);
+                const keel::i32 x1 = keel::min(maxW, keel::ceil_i32(r.Right() * scale) + 2);
+                const keel::i32 y1 = keel::min(maxH, keel::ceil_i32(r.Bottom() * scale) + 2);
+                if (x1 > x0 && y1 > y0) {
+                    vgpu.flush_2d_rect(
+                        keel::as<keel::u32>(x0),
+                        keel::as<keel::u32>(y0),
+                        keel::as<keel::u32>(x1 - x0),
+                        keel::as<keel::u32>(y1 - y0)
+                    );
+                }
+            }
+        }
+    }
 }
 
 } // namespace guikit::bare

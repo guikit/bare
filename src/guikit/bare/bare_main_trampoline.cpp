@@ -30,9 +30,7 @@ void RegisterBarePlatform() noexcept {
     guikit::sw::RegisterSwVectorBackend();
     RegisterDefaultPlatform(PlatformRegistration{
         .createWindow = &CreateBarePlatformWindow,
-        .createCanvas = [](IPlatformWindow& /*w*/) -> keel::UniquePtr<ICanvas> {
-            return guikit::sw::CreateSwCanvas(true);
-        },
+        .createCanvas = nullptr,
         .graphicsApi = GraphicsApi::None
     });
 }

@@ -468,6 +468,51 @@ void TestWcPresenterScaledDirtyRects() {
     CheckEq(vram32[keel::as<keel::usize>(70u) * kW + 70u], baseBg, "75% scaled dirty rect leaves (70,70) untouched");
 }
 
+void TestWcPresenterHardwareCursorAndRasterize64() {
+    constexpr keel::u32 kW = 64u;
+    constexpr keel::u32 kH = 64u;
+    constexpr keel::u32 baseSrc = 0xFF332211u;
+    constexpr keel::u32 baseBg = 0xFF112233u;
+
+    keel::Array<keel::u32> src;
+    src.resize(keel::as<keel::usize>(kW) * kH, baseSrc);
+    keel::Array<keel::u8> vram;
+    vram.resize(keel::as<keel::usize>(kW) * kH * 4u, 0u);
+    auto* vram32 = reinterpret_cast<keel::u32*>(vram.data());
+
+    guikit::bare::BareWcPresenter presenter;
+    presenter.Attach(MakeBgraFb(kW, kH), keel::MutByteRef(vram.data(), vram.size()));
+    presenter.SetHardwareCursorEnabled(true);
+    Check(presenter.IsHardwareCursorEnabled(), "hardware cursor enabled");
+    presenter.UpdateCursor(16, 16, guikit::CursorType::Default, true);
+    presenter.Present(src.data(), kW, kH, kW, {}, true);
+
+    bool vramUnmodifiedBySwCursor = true;
+    for (keel::usize i = 0u; i < keel::as<keel::usize>(kW) * kH; ++i) {
+        if (vram32[i] != baseBg) {
+            vramUnmodifiedBySwCursor = false;
+            break;
+        }
+    }
+    Check(vramUnmodifiedBySwCursor, "software cursor skipped when hardware cursor enabled");
+
+    keel::Array<keel::u32> curImg;
+    curImg.resize(64u * 64u, 0xDEADBEEFu);
+    keel::u32 hotX = 99u;
+    keel::u32 hotY = 99u;
+    guikit::bare::BareWcPresenter::RasterizeCursorBgra64(guikit::CursorType::Pointer, curImg.data(), hotX, hotY);
+    CheckEq(hotX, 5u, "pointer cursor hotX == 5");
+    CheckEq(hotY, 1u, "pointer cursor hotY == 1");
+    CheckEq(curImg[63u * 64u + 63u], 0u, "cursor image background is transparent");
+    keel::usize outlineCount = 0u;
+    keel::usize fillCount = 0u;
+    for (keel::usize i = 0u; i < curImg.size(); ++i) {
+        if (curImg[i] == 0xFF0C0E12u) ++outlineCount;
+        else if (curImg[i] == 0xFFFCFCFFu) ++fillCount;
+    }
+    Check(outlineCount > 0u && fillCount > 0u, "cursor image contains outline and fill pixels");
+}
+
 } // namespace
 
 int main() {
@@ -478,8 +523,9 @@ int main() {
     TestEndToEndSwCanvasAndWcPresenter();
     TestWcPresenterFrontSurfaceIsolation();
     TestWcPresenterScaledDirtyRects();
+    TestWcPresenterHardwareCursorAndRasterize64();
     if (g_failures == 0) {
-        keel::println("[PASS] test_bare_platform (7/7 tests)");
+        keel::println("[PASS] test_bare_platform (8/8 tests)");
         return 0;
     }
     keel::eprintln("[FAIL] test_bare_platform: {} failure(s)", g_failures);

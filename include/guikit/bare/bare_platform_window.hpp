@@ -11,6 +11,7 @@
 #include "keel/bare/cpu.h"
 #include "keel/bare/sched.h"
 #include "keel/bare/system_session.h"
+#include "keel/bare/virgl_gles3.h"
 #include "keel/static_array.h"
 #include "keel/sync.h"
 
@@ -30,7 +31,9 @@ public:
     void Destroy() noexcept override;
 
     bool PumpEvents(Context& ui, bool reactiveMode, keel::i32 sleepTimeoutMs) override;
-    void SwapBuffers() noexcept override {}
+    bool MakeContextCurrent() noexcept override;
+    void SwapBuffers() noexcept override;
+    [[nodiscard]] GlProcAddressFn GetGlProcAddressFn() const noexcept override;
 
     [[nodiscard]] keel::UniquePtr<ICanvas> CreateDefaultCanvas() override;
     void PresentCpuFramebuffer(
@@ -58,9 +61,14 @@ public:
     [[nodiscard]] BareInputTranslator& Input() noexcept { return m_input; }
     [[nodiscard]] const BareInputTranslator& Input() const noexcept { return m_input; }
     [[nodiscard]] keel::bare::SystemSession* Session() const noexcept { return m_session; }
+    [[nodiscard]] bool IsVirglActive() const noexcept { return m_virglActive; }
+    [[nodiscard]] keel::u64 GpuSwapCount() const noexcept { return m_gpuSwapCount; }
+    [[nodiscard]] bool ReadbackGpuFrame() noexcept;
 
 private:
     static constexpr keel::usize kInputQueueCap = 256u;
+    static constexpr keel::usize kMaxRenderWorkers = 7u;
+    using TileBodyFn = void(*)(keel::u32 tileIdx, void* bodyCtx);
 
     enum class QueuedInputKind : keel::u8 {
         Ps2Key = 0,
@@ -85,7 +93,17 @@ private:
     void EnqueueInputEventLocked(const QueuedInputEvent& ev) noexcept;
     bool DrainQueuedEvents(Context& ui);
 
+    static void RenderWorkerEntry(void* arg) noexcept;
+    static void ParallelTileEntry(keel::u32 tileCount, void* userCtx, TileBodyFn tileBody, void* bodyCtx) noexcept;
+    void RenderWorkerLoop() noexcept;
+    void StartRenderPool() noexcept;
+    void StopRenderPool() noexcept;
+    void DispatchParallelTiles(keel::u32 tileCount, TileBodyFn tileBody, void* bodyCtx) noexcept;
+
     keel::bare::SystemSession* m_session{nullptr};
+    keel::bare::VirglGlEs3Context m_virgl{};
+    bool m_virglActive{false};
+    keel::u64 m_gpuSwapCount{0u};
     Context* m_boundUi{nullptr};
     WindowHostCallbacks m_callbacks{};
     BareWcPresenter m_presenter{};
@@ -111,6 +129,20 @@ private:
     keel::Atomic<bool> m_workerRunning{false};
     keel::Atomic<bool> m_workerStop{false};
     keel::u64 m_workerHandle{0u};
+
+    keel::Mutex m_renderLock{};
+    keel::CondVar m_renderWorkCv{};
+    keel::CondVar m_renderDoneCv{};
+    keel::u64 m_renderEpoch{0u};
+    keel::u32 m_renderTileCount{0u};
+    TileBodyFn m_renderTileBody{nullptr};
+    void* m_renderBodyCtx{nullptr};
+    keel::Atomic<keel::u32> m_renderNextTile{0u};
+    keel::u32 m_renderPendingWorkers{0u};
+    bool m_renderStop{false};
+    keel::Atomic<bool> m_renderPoolRunning{false};
+    keel::StaticArray<keel::u64, kMaxRenderWorkers> m_renderWorkerHandles{};
+    keel::u32 m_renderWorkerCount{0u};
 };
 
 } // namespace guikit::bare
