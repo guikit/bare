@@ -62,12 +62,16 @@ public:
         return m_hwCursorEnabled;
     }
 
+    /// Sets cursor DPI scale factor (clamped to `[1.0f, 2.5f]`) for software and 64x64 hardware cursors.
+    void SetCursorScale(keel::f32 dpiScale) noexcept;
+
     /// Rasterizes a built-in outlined cursor shape into a 64x64 BGRA8888 buffer (for VirtIO-GPU cursorq).
     static void RasterizeCursorBgra64(
         CursorType type,
         keel::u32* outBgra64x64,
         keel::u32& outHotX,
-        keel::u32& outHotY
+        keel::u32& outHotY,
+        keel::f32 dpiScale = 1.0f
     ) noexcept;
 
     /// Moves the software cursor while preserving its active shape and visibility.
@@ -163,6 +167,7 @@ private:
     CursorType m_cursorType{CursorType::Default};
     bool m_cursorVisible{true};
     bool m_hwCursorEnabled{false};
+    keel::f32 m_cursorScale{1.0f};
 
     bool m_hasDrawnCursor{false};
     IntRect m_lastDrawnCursorRect{};

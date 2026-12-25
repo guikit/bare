@@ -24,6 +24,7 @@ bool BarePlatformWindow::Create(const PlatformWindowDesc& desc, Context& ui, Win
     StopInputWorker();
     m_boundUi = &ui;
     m_callbacks = keel::move(callbacks);
+    m_highDpi = desc.highDpi;
     m_vsync = desc.vsync;
     m_closeRequested.store(false, keel::MemoryOrder::Release);
     m_activeCursor = CursorType::Default;
@@ -36,11 +37,15 @@ bool BarePlatformWindow::Create(const PlatformWindowDesc& desc, Context& ui, Win
         const auto& fb = m_session->framebuffer_info();
         m_fbWidth = keel::as<keel::i32>(fb.width);
         m_fbHeight = keel::as<keel::i32>(fb.height);
+        UpdateDisplayMetrics(fb);
         m_presenter.Attach(fb, m_session->vram_wc());
     } else {
         m_fbWidth = keel::max(320, desc.width);
         m_fbHeight = keel::max(240, desc.height);
+        m_dpiScale = 1.0f;
+        m_pixelsPerMm = 96.0f / 25.4f;
     }
+    m_presenter.SetCursorScale(m_dpiScale);
 
     m_input.SetViewportSize(m_fbWidth, m_fbHeight);
     m_workerPtrX = m_input.PointerX();
@@ -70,7 +75,7 @@ bool BarePlatformWindow::Create(const PlatformWindowDesc& desc, Context& ui, Win
         curImg.resize(64u * 64u, 0u);
         keel::u32 hotX = 0u;
         keel::u32 hotY = 0u;
-        BareWcPresenter::RasterizeCursorBgra64(m_activeCursor, curImg.data(), hotX, hotY);
+        BareWcPresenter::RasterizeCursorBgra64(m_activeCursor, curImg.data(), hotX, hotY, m_dpiScale);
         m_session->virtio_gpu().set_cursor_image(
             curImg.data(), hotX, hotY,
             keel::as<keel::u32>(m_input.PointerX()),
@@ -585,7 +590,7 @@ void BarePlatformWindow::SetCursor(CursorType cursor) noexcept {
         curImg.resize(64u * 64u, 0u);
         keel::u32 hotX = 0u;
         keel::u32 hotY = 0u;
-        BareWcPresenter::RasterizeCursorBgra64(m_activeCursor, curImg.data(), hotX, hotY);
+        BareWcPresenter::RasterizeCursorBgra64(m_activeCursor, curImg.data(), hotX, hotY, m_dpiScale);
         m_session->virtio_gpu().set_cursor_image(
             curImg.data(), hotX, hotY,
             keel::as<keel::u32>(m_workerPtrX),
@@ -619,8 +624,61 @@ keel::StringRef BarePlatformWindow::GetPlatformName() const noexcept {
 #endif
 }
 
+void BarePlatformWindow::UpdateDisplayMetrics(const keel::bare::FramebufferInfo& fb) noexcept {
+    const keel::u32 dpi = fb.effective_dpi();
+    const keel::f32 q = keel::clamp(
+        keel::as<keel::f32>(keel::round_i32((keel::as<keel::f32>(dpi) / 96.0f) * 4.0f)) * 0.25f,
+        1.0f,
+        3.0f
+    );
+    m_dpiScale = m_highDpi ? q : 1.0f;
+    m_pixelsPerMm = (fb.width > 0u && fb.width_mm >= 50u)
+        ? (keel::as<keel::f32>(fb.width) / keel::as<keel::f32>(fb.width_mm))
+        : (keel::as<keel::f32>(dpi) / 25.4f);
+}
+
+void BarePlatformWindow::PollDisplayResize(Context& ui) {
+    if (!m_session || !m_session->has_virtio_gpu() || !m_session->virtio_gpu().has_display_event()) {
+        return;
+    }
+    keel::u32 oldResId = 0u;
+    if (!m_session->poll_display_resize(m_virglActive, oldResId)) {
+        return;
+    }
+    const auto& fb = m_session->framebuffer_info();
+    m_fbWidth = keel::as<keel::i32>(fb.width);
+    m_fbHeight = keel::as<keel::i32>(fb.height);
+    UpdateDisplayMetrics(fb);
+    m_input.SetViewportSize(m_fbWidth, m_fbHeight);
+    m_workerPtrX = keel::clamp(m_workerPtrX, 0, keel::max(0, m_fbWidth - 1));
+    m_workerPtrY = keel::clamp(m_workerPtrY, 0, keel::max(0, m_fbHeight - 1));
+    m_presenter.Attach(fb, m_session->vram_wc());
+    m_presenter.SetCursorScale(m_dpiScale);
+    m_presenter.SetHardwareCursorEnabled(true);
+    if (m_virglActive) {
+        keel::discard(m_virgl.resize_fbo0(oldResId, fb.width, fb.height));
+        m_virgl.make_current();
+    }
+    keel::Array<keel::u32> curImg;
+    curImg.resize(64u * 64u, 0u);
+    keel::u32 hotX = 0u;
+    keel::u32 hotY = 0u;
+    BareWcPresenter::RasterizeCursorBgra64(m_activeCursor, curImg.data(), hotX, hotY, m_dpiScale);
+    m_session->virtio_gpu().set_cursor_image(
+        curImg.data(), hotX, hotY,
+        keel::as<keel::u32>(m_workerPtrX),
+        keel::as<keel::u32>(m_workerPtrY),
+        m_activeCursor != CursorType::Hidden
+    );
+    if (m_callbacks.onResize) {
+        m_callbacks.onResize(m_fbWidth, m_fbHeight);
+    }
+    ui.RequestRepaint(2);
+}
+
 bool BarePlatformWindow::PumpEvents(Context& ui, bool reactiveMode, keel::i32 sleepTimeoutMs) {
     m_skipRenderThisStep = false;
+    PollDisplayResize(ui);
     if (m_closeRequested.load(keel::MemoryOrder::Acquire)) {
         if (!m_callbacks.onCloseRequested || m_callbacks.onCloseRequested()) {
             return false;

@@ -15,6 +15,12 @@ param(
 
     [int]$Smp = 0,
 
+    [int]$Width = 0,
+
+    [int]$Height = 0,
+
+    [int]$Dpi = 0,
+
     [string]$SerialLog = '',
 
     [string]$BuildDir = ''
@@ -87,17 +93,50 @@ public static class GuikitWinMmTimer {
     private static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForSystem();
+
+    public static void QueryHostDisplayMetrics(out int physW, out int physH, out int dpi) {
+        physW = 1920;
+        physH = 1080;
+        dpi = 96;
+        IntPtr prevCtx = IntPtr.Zero;
+        try {
+            prevCtx = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        } catch {}
+        try {
+            int w = GetSystemMetrics(0);
+            int h = GetSystemMetrics(1);
+            if (w >= 640 && h >= 480) {
+                physW = w;
+                physH = h;
+            }
+            uint d = GetDpiForSystem();
+            if (d >= 48 && d <= 600) {
+                dpi = (int)d;
+            }
+        } catch {} finally {
+            if (prevCtx != IntPtr.Zero) {
+                try { SetThreadDpiAwarenessContext(prevCtx); } catch {}
+            }
+        }
+    }
 
     private static volatile bool _stopFocusWatcher = false;
     private static Thread _focusThread = null;
 
-    public static void StartPostBootFocusWatcher(string exePath) {
+    public static void StartPostBootFocusWatcher(string exePath, int minClientWidth) {
         StopPostBootFocusWatcher();
         string procName = Path.GetFileNameWithoutExtension(exePath);
         DateTime launchUtc = DateTime.UtcNow.AddSeconds(-1);
         _stopFocusWatcher = false;
         _focusThread = new Thread(() => {
             try {
+                try { SetThreadDpiAwarenessContext(new IntPtr(-4)); } catch {}
                 DateTime deadline = DateTime.UtcNow.AddSeconds(10);
                 while (!_stopFocusWatcher && DateTime.UtcNow < deadline) {
                     int targetPid = 0;
@@ -126,7 +165,7 @@ public static class GuikitWinMmTimer {
                             GetWindowThreadProcessId(hwnd, out wpid);
                             if (wpid != pidMatch) return true;
                             RECT rc;
-                            if (GetClientRect(hwnd, out rc) && (rc.Right - rc.Left) >= 1024) {
+                            if (GetClientRect(hwnd, out rc) && (rc.Right - rc.Left) >= minClientWidth) {
                                 found = hwnd;
                                 return false;
                             }
@@ -156,13 +195,14 @@ public static class GuikitWinMmTimer {
 }
 "@ -ErrorAction SilentlyContinue
 
-function Invoke-QemuWithHiResTimer([string]$Exe, [string[]]$QemuArgs, [bool]$SdlSafeStartup = $false) {
+function Invoke-QemuWithHiResTimer([string]$Exe, [string[]]$QemuArgs, [bool]$SdlSafeStartup = $false, [int]$MinFocusWidth = 1024) {
     $timerActive = $false
     $consoleModeSaved = $false
     $origConsoleMode = [uint32]0
     $hIn = [IntPtr]::Zero
     $sdlEnvSaved = $false
     $prevSdlActivate = $null
+    $prevSdlDpi = $null
     $focusWatcherStarted = $false
     try {
         $hIn = [GuikitWinMmTimer]::GetStdHandle(-10)
@@ -184,10 +224,12 @@ function Invoke-QemuWithHiResTimer([string]$Exe, [string[]]$QemuArgs, [bool]$Sdl
     try {
         if ($SdlSafeStartup) {
             $prevSdlActivate = $env:SDL_WINDOW_ACTIVATE_WHEN_SHOWN
+            $prevSdlDpi = $env:SDL_WINDOWS_DPI_AWARENESS
             $env:SDL_WINDOW_ACTIVATE_WHEN_SHOWN = '0'
+            $env:SDL_WINDOWS_DPI_AWARENESS = 'permonitorv2'
             $sdlEnvSaved = $true
             try {
-                [GuikitWinMmTimer]::StartPostBootFocusWatcher($Exe)
+                [GuikitWinMmTimer]::StartPostBootFocusWatcher($Exe, $MinFocusWidth)
                 $focusWatcherStarted = $true
             } catch {}
         }
@@ -202,6 +244,11 @@ function Invoke-QemuWithHiResTimer([string]$Exe, [string[]]$QemuArgs, [bool]$Sdl
                 Remove-Item Env:SDL_WINDOW_ACTIVATE_WHEN_SHOWN -ErrorAction SilentlyContinue
             } else {
                 $env:SDL_WINDOW_ACTIVATE_WHEN_SHOWN = $prevSdlActivate
+            }
+            if ($null -eq $prevSdlDpi) {
+                Remove-Item Env:SDL_WINDOWS_DPI_AWARENESS -ErrorAction SilentlyContinue
+            } else {
+                $env:SDL_WINDOWS_DPI_AWARENESS = $prevSdlDpi
             }
         }
         if ($timerActive) {
@@ -234,6 +281,36 @@ $TargetName = switch ($App) {
 }
 
 $SerialArg = if ([string]::IsNullOrEmpty($SerialLog)) { 'stdio' } else { "file:$SerialLog" }
+
+$IsInteractiveSdl = ($Display -like 'sdl*')
+$HostPhysW = 1920
+$HostPhysH = 1080
+$HostDpi = 96
+try {
+    [GuikitWinMmTimer]::QueryHostDisplayMetrics([ref]$HostPhysW, [ref]$HostPhysH, [ref]$HostDpi)
+} catch {}
+$EffDpi = if ($Dpi -gt 0) {
+    [Math]::Max(48, [Math]::Min(600, $Dpi))
+} elseif ($IsInteractiveSdl) {
+    $HostDpi
+} else {
+    96
+}
+$UiScale = [Math]::Max(1.0, [Math]::Min(3.0, [Math]::Round(($EffDpi / 96.0) * 4.0) * 0.25))
+$EffW = if ($Width -gt 0) { $Width } else { [int][Math]::Round(1280.0 * $UiScale) }
+$EffH = if ($Height -gt 0) { $Height } else { [int][Math]::Round(800.0 * $UiScale) }
+if ($Width -le 0) {
+    $MaxW = [int][Math]::Floor($HostPhysW * 0.88)
+    if ($EffW -gt $MaxW) { $EffW = $MaxW }
+}
+if ($Height -le 0) {
+    $MaxH = [int][Math]::Floor($HostPhysH * 0.85)
+    if ($EffH -gt $MaxH) { $EffH = $MaxH }
+}
+$EffW = [Math]::Max(640, ($EffW -band (-bnot 1)))
+$EffH = [Math]::Max(480, ($EffH -band (-bnot 1)))
+$VideoCmd = "video=${EffW}x${EffH}@${EffDpi}"
+$MinFocusW = [Math]::Max(641, [Math]::Min(1024, $EffW))
 
 if ($Arch -eq 'x86_64') {
     $QemuExe = 'C:\Program Files\qemu\qemu-system-x86_64.exe'
@@ -288,9 +365,9 @@ if ($Arch -eq 'x86_64') {
     $IsSdlDisplay = ($Display -like 'sdl*')
     $MachineArg = if ($IsSdlDisplay) { 'q35,i8042=off' } else { 'q35' }
     $X86DisplayDevArgs = if ($IsSdlDisplay -and $UseGpuMode -eq 'virgl') {
-        @('-device', 'virtio-gpu-gl-pci,edid=off,xres=640,yres=480')
+        @('-device', 'virtio-gpu-gl-pci,edid=on,xres=640,yres=480')
     } elseif ($IsSdlDisplay -and $UseGpuMode -eq '2d') {
-        @('-device', 'virtio-gpu-pci,edid=off,xres=640,yres=480')
+        @('-device', 'virtio-gpu-pci,edid=on,xres=640,yres=480')
     } else {
         $DisplayDevArgs
     }
@@ -312,14 +389,17 @@ if ($Arch -eq 'x86_64') {
         '-device', 'usb-kbd,bus=xhci0.0,port=1',
         '-device', 'usb-tablet,bus=xhci0.0,port=2'
     )
+    if ($App -ne 'selftest') {
+        $ArgsList += @('-smbios', "type=11,value=$VideoCmd")
+    }
     if ($UseGpuMode -ne 'ramfb') {
         $ArgsList += @('-vga', 'none') + $X86DisplayDevArgs
     }
     if ($App -eq 'selftest') {
         $ArgsList += @('-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04')
     }
-    Write-Host "Launching QEMU x86_64 UEFI ($TargetName, accel=$UseAccel, cpu=$CpuModel, smp=$EffSmp, gpu=$UseGpuMode) from $EspDir ..."
-    $rc = Invoke-QemuWithHiResTimer $QemuExe $ArgsList $IsSdlDisplay
+    Write-Host "Launching QEMU x86_64 UEFI ($TargetName, accel=$UseAccel, cpu=$CpuModel, smp=$EffSmp, gpu=$UseGpuMode, video=${EffW}x${EffH}@${EffDpi}dpi) from $EspDir ..."
+    $rc = Invoke-QemuWithHiResTimer $QemuExe $ArgsList $IsSdlDisplay $MinFocusW
     if ($App -eq 'selftest') {
         if ($rc -eq 33) { exit 0 }
         exit $rc
@@ -363,10 +443,12 @@ if ($Arch -eq 'x86_64') {
     )
     if ($App -eq 'selftest') {
         $ArgsList += @('-semihosting-config', 'enable=on,target=native')
+    } else {
+        $ArgsList += @('-append', $VideoCmd)
     }
     $ArgsList += @('-kernel', $KernelImg)
-    Write-Host "Launching QEMU AArch64 ($TargetName, gpu=$UseGpuMode) from $KernelImg ..."
-    $rc = Invoke-QemuWithHiResTimer $QemuExe $ArgsList ($Display -like 'sdl*')
+    Write-Host "Launching QEMU AArch64 ($TargetName, gpu=$UseGpuMode, video=${EffW}x${EffH}@${EffDpi}dpi) from $KernelImg ..."
+    $rc = Invoke-QemuWithHiResTimer $QemuExe $ArgsList ($Display -like 'sdl*') $MinFocusW
     exit $rc
 } elseif ($Arch -eq 'riscv64') {
     $QemuExe = 'C:\Program Files\qemu\qemu-system-riscv64.exe'
@@ -405,8 +487,11 @@ if ($Arch -eq 'x86_64') {
         '-device', 'usb-tablet,bus=xhci0.0,port=2',
         '-kernel', $KernelImg
     )
-    Write-Host "Launching QEMU RISC-V 64 ($TargetName, gpu=$UseGpuMode) from $KernelImg ..."
-    $rc = Invoke-QemuWithHiResTimer $QemuExe $ArgsList ($Display -like 'sdl*')
+    if ($App -ne 'selftest') {
+        $ArgsList += @('-append', $VideoCmd)
+    }
+    Write-Host "Launching QEMU RISC-V 64 ($TargetName, gpu=$UseGpuMode, video=${EffW}x${EffH}@${EffDpi}dpi) from $KernelImg ..."
+    $rc = Invoke-QemuWithHiResTimer $QemuExe $ArgsList ($Display -like 'sdl*') $MinFocusW
     exit $rc
 } elseif ($Arch -eq 'loongarch64') {
     $QemuExe = 'C:\Program Files\qemu\qemu-system-loongarch64.exe'
@@ -445,7 +530,10 @@ if ($Arch -eq 'x86_64') {
         '-device', 'usb-tablet,bus=xhci0.0,port=2',
         '-kernel', $KernelElf
     )
-    Write-Host "Launching QEMU LoongArch64 ($TargetName, gpu=$UseGpuMode) from $KernelElf ..."
-    $rc = Invoke-QemuWithHiResTimer $QemuExe $ArgsList ($Display -like 'sdl*')
+    if ($App -ne 'selftest') {
+        $ArgsList += @('-append', $VideoCmd)
+    }
+    Write-Host "Launching QEMU LoongArch64 ($TargetName, gpu=$UseGpuMode, video=${EffW}x${EffH}@${EffDpi}dpi) from $KernelElf ..."
+    $rc = Invoke-QemuWithHiResTimer $QemuExe $ArgsList ($Display -like 'sdl*') $MinFocusW
     exit $rc
 }

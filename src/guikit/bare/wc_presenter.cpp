@@ -344,11 +344,16 @@ BareWcPresenter::IntRect BareWcPresenter::CursorBoundsLocked(keel::i32 x, keel::
         return IntRect{};
     }
     const CursorSample m = GetCursorMetrics(type);
+    const keel::f32 s = keel::clamp(m_cursorScale, 1.0f, 2.5f);
+    const keel::i32 sw = keel::min(64, keel::max(1, keel::round_i32(keel::as<keel::f32>(m.w) * s)));
+    const keel::i32 sh = keel::min(64, keel::max(1, keel::round_i32(keel::as<keel::f32>(m.h) * s)));
+    const keel::i32 sHotX = keel::clamp(keel::round_i32(keel::as<keel::f32>(m.hotX) * s), 0, sw - 1);
+    const keel::i32 sHotY = keel::clamp(keel::round_i32(keel::as<keel::f32>(m.hotY) * s), 0, sh - 1);
     return IntRect{
-        keel::max(0, x - m.hotX),
-        keel::max(0, y - m.hotY),
-        keel::min(keel::as<keel::i32>(m_fb.width), x - m.hotX + m.w),
-        keel::min(keel::as<keel::i32>(m_fb.height), y - m.hotY + m.h)
+        keel::max(0, x - sHotX),
+        keel::max(0, y - sHotY),
+        keel::min(keel::as<keel::i32>(m_fb.width), x - sHotX + sw),
+        keel::min(keel::as<keel::i32>(m_fb.height), y - sHotY + sh)
     };
 }
 
@@ -376,8 +381,13 @@ void BareWcPresenter::FlushRectLocked(IntRect rect) noexcept {
 
     const bool drawCur = !m_hwCursorEnabled && m_cursorVisible && (m_cursorType != CursorType::Hidden);
     const CursorSample curM = GetCursorMetrics(m_cursorType);
-    const keel::i32 curX0 = m_cursorX - curM.hotX;
-    const keel::i32 curY0 = m_cursorY - curM.hotY;
+    const keel::f32 curScale = keel::clamp(m_cursorScale, 1.0f, 2.5f);
+    const keel::i32 curSw = keel::min(64, keel::max(1, keel::round_i32(keel::as<keel::f32>(curM.w) * curScale)));
+    const keel::i32 curSh = keel::min(64, keel::max(1, keel::round_i32(keel::as<keel::f32>(curM.h) * curScale)));
+    const keel::i32 curHotX = keel::clamp(keel::round_i32(keel::as<keel::f32>(curM.hotX) * curScale), 0, curSw - 1);
+    const keel::i32 curHotY = keel::clamp(keel::round_i32(keel::as<keel::f32>(curM.hotY) * curScale), 0, curSh - 1);
+    const keel::i32 curX0 = m_cursorX - curHotX;
+    const keel::i32 curY0 = m_cursorY - curHotY;
     const keel::u32 curOutlineFb = m_fb.encode_rgb(12u, 14u, 18u, 255u);
     const keel::u32 curFillFb = m_fb.encode_rgb(252u, 252u, 255u, 255u);
 
@@ -396,12 +406,13 @@ void BareWcPresenter::FlushRectLocked(IntRect rect) noexcept {
             }
         }
 
-        if (drawCur && y >= curY0 && y < curY0 + curM.h) {
-            const keel::i32 ly = y - curY0;
+        if (drawCur && y >= curY0 && y < curY0 + curSh) {
+            const keel::i32 ly = keel::clamp(keel::as<keel::i32>(keel::as<keel::f32>(y - curY0) / curScale), 0, curM.h - 1);
             const keel::i32 ovX0 = keel::max(x0, curX0);
-            const keel::i32 ovX1 = keel::min(x1, curX0 + curM.w);
+            const keel::i32 ovX1 = keel::min(x1, curX0 + curSw);
             for (keel::i32 x = ovX0; x < ovX1; ++x) {
-                const CursorPixel cp = SampleCursorMask(m_cursorType, x - curX0, ly);
+                const keel::i32 lx = keel::clamp(keel::as<keel::i32>(keel::as<keel::f32>(x - curX0) / curScale), 0, curM.w - 1);
+                const CursorPixel cp = SampleCursorMask(m_cursorType, lx, ly);
                 if (cp == CursorPixel::Outline) {
                     stage[x - x0] = curOutlineFb;
                 } else if (cp == CursorPixel::Fill) {
@@ -596,11 +607,33 @@ void BareWcPresenter::SetHardwareCursorEnabled(bool enabled) noexcept {
     }
 }
 
+void BareWcPresenter::SetCursorScale(keel::f32 dpiScale) noexcept {
+    keel::LockGuard<keel::Mutex> guard(m_lock);
+    const keel::f32 clamped = keel::clamp(dpiScale, 1.0f, 2.5f);
+    if (clamped == m_cursorScale) {
+        return;
+    }
+    const IntRect oldRect = (!m_hwCursorEnabled && m_hasDrawnCursor) ? m_lastDrawnCursorRect : IntRect{};
+    m_cursorScale = clamped;
+    if (!m_hwCursorEnabled && m_hasFrontSurface && m_frontW > 0u && m_frontH > 0u) {
+        if (!oldRect.Empty()) {
+            FlushRectLocked(oldRect);
+        }
+        const IntRect newRect = m_cursorVisible ? CursorBoundsLocked(m_cursorX, m_cursorY, m_cursorType) : IntRect{};
+        if (!newRect.Empty()) {
+            FlushRectLocked(newRect);
+        }
+        m_lastDrawnCursorRect = newRect;
+        m_hasDrawnCursor = !newRect.Empty();
+    }
+}
+
 void BareWcPresenter::RasterizeCursorBgra64(
     CursorType type,
     keel::u32* outBgra64x64,
     keel::u32& outHotX,
-    keel::u32& outHotY
+    keel::u32& outHotY,
+    keel::f32 dpiScale
 ) noexcept {
     outHotX = 0u;
     outHotY = 0u;
@@ -609,13 +642,18 @@ void BareWcPresenter::RasterizeCursorBgra64(
     if (type == CursorType::Hidden) return;
 
     const CursorSample m = GetCursorMetrics(type);
-    outHotX = keel::as<keel::u32>(keel::max(0, m.hotX));
-    outHotY = keel::as<keel::u32>(keel::max(0, m.hotY));
+    const keel::f32 s = keel::clamp(dpiScale, 1.0f, 2.5f);
+    const keel::i32 sw = keel::min(64, keel::max(1, keel::round_i32(keel::as<keel::f32>(m.w) * s)));
+    const keel::i32 sh = keel::min(64, keel::max(1, keel::round_i32(keel::as<keel::f32>(m.h) * s)));
+    outHotX = keel::as<keel::u32>(keel::clamp(keel::round_i32(keel::as<keel::f32>(m.hotX) * s), 0, sw - 1));
+    outHotY = keel::as<keel::u32>(keel::clamp(keel::round_i32(keel::as<keel::f32>(m.hotY) * s), 0, sh - 1));
     constexpr keel::u32 kOutlineBgra = 0xFF0C0E12u;
     constexpr keel::u32 kFillBgra = 0xFFFCFCFFu;
-    for (keel::i32 y = 0; y < m.h && y < 64; ++y) {
-        for (keel::i32 x = 0; x < m.w && x < 64; ++x) {
-            const CursorPixel cp = SampleCursorMask(type, x, y);
+    for (keel::i32 y = 0; y < sh; ++y) {
+        const keel::i32 sy = keel::clamp(keel::as<keel::i32>(keel::as<keel::f32>(y) / s), 0, m.h - 1);
+        for (keel::i32 x = 0; x < sw; ++x) {
+            const keel::i32 sx = keel::clamp(keel::as<keel::i32>(keel::as<keel::f32>(x) / s), 0, m.w - 1);
+            const CursorPixel cp = SampleCursorMask(type, sx, sy);
             if (cp == CursorPixel::Outline) {
                 outBgra64x64[keel::as<keel::usize>(y) * 64u + keel::as<keel::usize>(x)] = kOutlineBgra;
             } else if (cp == CursorPixel::Fill) {

@@ -49,6 +49,8 @@ public:
 
     [[nodiscard]] keel::i32 GetFramebufferWidth() const noexcept override { return m_fbWidth; }
     [[nodiscard]] keel::i32 GetFramebufferHeight() const noexcept override { return m_fbHeight; }
+    [[nodiscard]] keel::f32 GetDpiScale() const noexcept override { return m_dpiScale; }
+    [[nodiscard]] keel::f32 GetDisplayPixelsPerMm() const noexcept override { return m_pixelsPerMm; }
     [[nodiscard]] bool ShouldRenderFrame() const noexcept override { return !m_skipRenderThisStep; }
     [[nodiscard]] bool IsVsyncEnabled() const noexcept override { return m_vsync; }
     void SetVsyncEnabled(bool enabled) noexcept override { m_vsync = enabled; }
@@ -99,6 +101,8 @@ private:
     void StartRenderPool() noexcept;
     void StopRenderPool() noexcept;
     void DispatchParallelTiles(keel::u32 tileCount, TileBodyFn tileBody, void* bodyCtx) noexcept;
+    void UpdateDisplayMetrics(const keel::bare::FramebufferInfo& fb) noexcept;
+    void PollDisplayResize(Context& ui);
 
     keel::bare::SystemSession* m_session{nullptr};
     keel::bare::VirglGlEs3Context m_virgl{};
@@ -111,6 +115,9 @@ private:
     keel::String m_clipboard;
     keel::i32 m_fbWidth{1280};
     keel::i32 m_fbHeight{800};
+    bool m_highDpi{true};
+    keel::f32 m_dpiScale{1.0f};
+    keel::f32 m_pixelsPerMm{96.0f / 25.4f};
     bool m_vsync{true};
     keel::Atomic<bool> m_closeRequested{false};
     bool m_skipRenderThisStep{false};

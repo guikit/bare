@@ -511,6 +511,26 @@ void TestWcPresenterHardwareCursorAndRasterize64() {
         else if (curImg[i] == 0xFFFCFCFFu) ++fillCount;
     }
     Check(outlineCount > 0u && fillCount > 0u, "cursor image contains outline and fill pixels");
+
+    // HiDPI scaling checks: 1.5x and 2.0x scale hotspot and increase pixel coverage within 64x64
+    keel::u32 hotX15 = 0u, hotY15 = 0u;
+    guikit::bare::BareWcPresenter::RasterizeCursorBgra64(guikit::CursorType::Pointer, curImg.data(), hotX15, hotY15, 1.5f);
+    CheckEq(hotX15, 8u, "pointer cursor hotX at 1.5x == 8");
+    CheckEq(hotY15, 2u, "pointer cursor hotY at 1.5x == 2");
+    keel::usize cov15 = 0u;
+    for (keel::usize i = 0u; i < curImg.size(); ++i) {
+        if (curImg[i] != 0u) ++cov15;
+    }
+
+    keel::u32 hotX20 = 0u, hotY20 = 0u;
+    guikit::bare::BareWcPresenter::RasterizeCursorBgra64(guikit::CursorType::Pointer, curImg.data(), hotX20, hotY20, 2.0f);
+    CheckEq(hotX20, 10u, "pointer cursor hotX at 2.0x == 10");
+    CheckEq(hotY20, 2u, "pointer cursor hotY at 2.0x == 2");
+    keel::usize cov20 = 0u;
+    for (keel::usize i = 0u; i < curImg.size(); ++i) {
+        if (curImg[i] != 0u) ++cov20;
+    }
+    Check(cov15 > (outlineCount + fillCount) && cov20 > cov15, "HiDPI cursor coverage increases with scale");
 }
 
 } // namespace
