@@ -7,6 +7,7 @@
 #include "guikit/fields/input_field.hpp"
 #include "guikit/layout/column.hpp"
 #include "guikit/layout/row.hpp"
+#include "guikit/views/image_view.hpp"
 #include "keel/bare/arch.h"
 #include "keel/math.h"
 #include "keel/number.h"
@@ -82,6 +83,20 @@ int main() {
         lut[i] = 0xFF000000u | ((255u - i) << 16u) | ((i / 2u) << 8u) | i;
     }
 
+    // Tiny 16x12 RGB float image to exercise guikit.imageview.v1 through VirGL TGSI compiler
+    constexpr keel::u32 kImgW = 16u;
+    constexpr keel::u32 kImgH = 12u;
+    keel::StaticArray<keel::f32, kImgW * kImgH * 3u> imgRgb{};
+    for (keel::u32 y = 0u; y < kImgH; ++y) {
+        for (keel::u32 x = 0u; x < kImgW; ++x) {
+            const keel::usize base = (keel::as<keel::usize>(y) * kImgW + x) * 3u;
+            imgRgb[base + 0u] = keel::as<keel::f32>(x) / keel::as<keel::f32>(kImgW - 1u);
+            imgRgb[base + 1u] = keel::as<keel::f32>(y) / keel::as<keel::f32>(kImgH - 1u);
+            imgRgb[base + 2u] = 0.5f;
+        }
+    }
+    guikit::ImageViewParams imgParams{};
+
     keel::i32 frame = 0;
     bool buttonClicked = false;
     guikit::Rect buttonRect{};
@@ -111,15 +126,17 @@ int main() {
 
         guikit::ProgressBar(ui, 0.75, 0.0, 1.0, {.showValue = true, .variant = guikit::UiVariant::Success});
 
-        // Exercise 2D LUT field pass and 3D depth-buffered scene pass inside SwCanvas
-        keel::discard(guikit::CanvasWidget(
-            ui,
-            guikit::Vec2{480.0f, 220.0f},
-            [&](guikit::ICanvas& canvas, guikit::Rect bounds, const guikit::Response&, const guikit::UiTheme&) {
-                const guikit::Rect lutRect{bounds.x, bounds.y, bounds.w * 0.48f, bounds.h};
-                const guikit::Rect scRect{bounds.x + bounds.w * 0.52f, bounds.y, bounds.w * 0.48f, bounds.h};
+        // Exercise 2D LUT field pass, 3D scene pass, and ImageView GPU shader pass side by side
+        {
+            auto visRow = guikit::Row(ui, {.gap = 12.0f});
+            keel::discard(guikit::CanvasWidget(
+                ui,
+                guikit::Vec2{420.0f, 180.0f},
+                [&](guikit::ICanvas& canvas, guikit::Rect bounds, const guikit::Response&, const guikit::UiTheme&) {
+                    const guikit::Rect lutRect{bounds.x, bounds.y, bounds.w * 0.48f, bounds.h};
+                    const guikit::Rect scRect{bounds.x + bounds.w * 0.52f, bounds.y, bounds.w * 0.48f, bounds.h};
 
-                static constexpr keel::StringRef kSelftestPolarFrag = R"(
+                    static constexpr keel::StringRef kSelftestPolarFrag = R"(
 #ifdef GL_ES
 precision highp float;
 #endif
@@ -136,40 +153,54 @@ void main() {
     gl_FragColor = vec4(c.rgb, 1.0);
 }
 )";
-                guikit::GpuShaderPassDesc pass{};
-                pass.widgetId = 0x101u;
-                pass.shader = {
-                    .shaderId = "selftest.polar.v1",
-                    .glslEs2 = kSelftestPolarFrag
-                };
-                pass.plotRect = lutRect;
-                pass.clipRect = lutRect;
-                pass.bgColor = guikit::Color(16, 20, 28, 255);
-                pass.dataField = keel::MdRef<keel::f32, 2>(keel::ArrayRef<keel::f32>(fieldData.data(), fieldData.size()), 8u, 8u);
-                pass.lutAbgr256 = keel::ArrayRef<keel::u32>(lut.data(), lut.size());
-                pass.dataNormOffset = 0.0f;
-                pass.dataNormScale = 1.0f;
-                canvas.DrawGpuShaderPass(pass, false);
+                    guikit::GpuShaderPassDesc pass{};
+                    pass.widgetId = 0x101u;
+                    pass.shader = {
+                        .shaderId = "selftest.polar.v1",
+                        .glslEs2 = kSelftestPolarFrag
+                    };
+                    pass.plotRect = lutRect;
+                    pass.clipRect = lutRect;
+                    pass.bgColor = guikit::Color(16, 20, 28, 255);
+                    pass.dataField = keel::MdRef<keel::f32, 2>(keel::ArrayRef<keel::f32>(fieldData.data(), fieldData.size()), 8u, 8u);
+                    pass.lutAbgr256 = keel::ArrayRef<keel::u32>(lut.data(), lut.size());
+                    pass.dataNormOffset = 0.0f;
+                    pass.dataNormScale = 1.0f;
+                    canvas.DrawGpuShaderPass(pass, false);
 
-                const keel::f32 cx = scRect.x + scRect.w * 0.5f;
-                const keel::f32 cy = scRect.y + scRect.h * 0.5f;
-                const guikit::Vertex3D tris[3] = {
-                    {{cx, cy - 70.0f}, 0.5f, guikit::Color(255, 110, 80, 255)},
-                    {{cx - 70.0f, cy + 60.0f}, 0.2f, guikit::Color(80, 210, 140, 255)},
-                    {{cx + 70.0f, cy + 60.0f}, 0.3f, guikit::Color(90, 150, 255, 255)}
-                };
-                const guikit::Line3D axes[2] = {
-                    {{cx - 80.0f, cy}, {cx + 80.0f, cy}, 0.4f, 0.4f, 2.0f, guikit::Color(240, 240, 255, 255)},
-                    {{cx, cy - 80.0f}, {cx, cy + 80.0f}, 0.4f, 0.4f, 2.0f, guikit::Color(240, 240, 255, 255)}
-                };
-                guikit::Scene3DPassDesc scene{};
-                scene.viewportRect = scRect;
-                scene.opaqueVertices = keel::ArrayRef<guikit::Vertex3D>(tris, 3u);
-                scene.lines = keel::ArrayRef<guikit::Line3D>(axes, 2u);
-                canvas.DrawScene3D(scene);
-            },
-            {.alwaysDirty = true}
-        ));
+                    const keel::f32 cx = scRect.x + scRect.w * 0.5f;
+                    const keel::f32 cy = scRect.y + scRect.h * 0.5f;
+                    const guikit::Vertex3D tris[3] = {
+                        {{cx, cy - 60.0f}, 0.5f, guikit::Color(255, 110, 80, 255)},
+                        {{cx - 60.0f, cy + 50.0f}, 0.2f, guikit::Color(80, 210, 140, 255)},
+                        {{cx + 60.0f, cy + 50.0f}, 0.3f, guikit::Color(90, 150, 255, 255)}
+                    };
+                    const guikit::Line3D axes[2] = {
+                        {{cx - 70.0f, cy}, {cx + 70.0f, cy}, 0.4f, 0.4f, 2.0f, guikit::Color(240, 240, 255, 255)},
+                        {{cx, cy - 70.0f}, {cx, cy + 70.0f}, 0.4f, 0.4f, 2.0f, guikit::Color(240, 240, 255, 255)}
+                    };
+                    guikit::Scene3DPassDesc scene{};
+                    scene.viewportRect = scRect;
+                    scene.opaqueVertices = keel::ArrayRef<guikit::Vertex3D>(tris, 3u);
+                    scene.lines = keel::ArrayRef<guikit::Line3D>(axes, 2u);
+                    canvas.DrawScene3D(scene);
+                },
+                {.alwaysDirty = true}
+            ));
+
+            const auto imgData = guikit::ImageViewData::FromFloat(
+                keel::ArrayRef<keel::f32>(imgRgb.data(), imgRgb.size()),
+                kImgW, kImgH, 3u, 55u
+            );
+            keel::discard(guikit::ImageView(ui, imgData, imgParams, {
+                .showSidebar = false,
+                .showTopToolbar = false,
+                .showStatusBar = false,
+                .width = 160.0f,
+                .height = 180.0f,
+                .minHeight = 96.0f
+            }));
+        }
     });
 
     if (!CheckPass(app.Initialize(), "MainWindow Initialize()")) return 1;
