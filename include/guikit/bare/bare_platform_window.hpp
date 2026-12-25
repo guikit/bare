@@ -17,6 +17,11 @@
 
 namespace guikit::bare {
 
+/// Registers or clears an externally mounted `/data` VFS device (e.g. USB Mass Storage `KEEL_LIVE`).
+void SetExternalDataVfsState(bool mounted, keel::StringRef deviceName) noexcept;
+[[nodiscard]] bool IsExternalDataVfsMounted() noexcept;
+[[nodiscard]] keel::StringRef GetExternalDataVfsDeviceName() noexcept;
+
 /// Bare-metal `IPlatformWindow` backed by `keel::bare::SystemSession`, unified
 /// `DisplayDriver` / `GlEs3Driver` HAL, `BareWcPresenter`, and `BareInputTranslator`.
 class BarePlatformWindow final : public IPlatformWindow {
@@ -62,6 +67,7 @@ public:
     void SetCursor(CursorType cursor) noexcept override;
     void RequestClose() noexcept override;
     [[nodiscard]] keel::StringRef GetPlatformName() const noexcept override;
+    void QueryPlatformDiagnostics(PlatformDiagnostics& out) const noexcept override;
 
     [[nodiscard]] BareWcPresenter& Presenter() noexcept { return m_presenter; }
     [[nodiscard]] const BareWcPresenter& Presenter() const noexcept { return m_presenter; }

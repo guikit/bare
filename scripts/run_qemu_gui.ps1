@@ -309,7 +309,7 @@ if ($Height -le 0) {
 }
 $EffW = [Math]::Max(640, ($EffW -band (-bnot 1)))
 $EffH = [Math]::Max(480, ($EffH -band (-bnot 1)))
-$VideoCmd = "video=${EffW}x${EffH}@${EffDpi}"
+$VideoCmd = "video=${EffW}x${EffH}@${EffDpi} format_blank_data=1"
 $MinFocusW = [Math]::Max(641, [Math]::Min(1024, $EffW))
 
 if ($Arch -eq 'x86_64') {

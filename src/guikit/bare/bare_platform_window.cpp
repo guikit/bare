@@ -666,6 +666,55 @@ keel::StringRef BarePlatformWindow::GetPlatformName() const noexcept {
 #endif
 }
 
+namespace {
+bool g_externalDataMounted = false;
+keel::FixedString<32> g_externalDataDevName{};
+} // namespace
+
+void SetExternalDataVfsState(bool mounted, keel::StringRef deviceName) noexcept {
+    g_externalDataMounted = mounted;
+    if (mounted) {
+        g_externalDataDevName.assign(deviceName);
+    } else {
+        g_externalDataDevName.clear();
+    }
+}
+
+bool IsExternalDataVfsMounted() noexcept {
+    return g_externalDataMounted;
+}
+
+keel::StringRef GetExternalDataVfsDeviceName() noexcept {
+    return g_externalDataDevName.as_ref();
+}
+
+void BarePlatformWindow::QueryPlatformDiagnostics(PlatformDiagnostics& out) const noexcept {
+    out.platformName.assign(GetPlatformName());
+    out.gpuBackendName.assign(ActiveGpuBackendName());
+    out.rendererName.assign(m_gpu3dActive ? "GlEs3Canvas (GPU)" : "SwCanvas (SMP)");
+    out.simdTargetName.assign(GetActiveSimdTargetName());
+    out.cpuOnlineCount = keel::max<keel::u32>(1u, keel::bare::online_cpu_count());
+    out.renderWorkerCount = m_renderWorkerCount;
+    out.presentCount = m_presenter.PresentCount();
+    out.cursorFlushCount = m_presenter.CursorFlushCount();
+    out.pixelsFlushed = m_presenter.PixelsFlushed();
+    out.gpuSwapCount = m_gpuSwapCount;
+    out.gpu3dActive = m_gpu3dActive;
+    out.vsyncActive = m_vsync;
+    if (m_display != nullptr) {
+        const auto caps = m_display->display_caps();
+        out.hwCursorActive = caps.has_hw_cursor;
+        out.edidActive = caps.has_edid;
+    }
+    if (m_session != nullptr && m_session->is_data_mounted()) {
+        out.dataVfsMounted = true;
+        out.storageDeviceName.assign(m_session->block_device_name());
+    } else if (IsExternalDataVfsMounted()) {
+        out.dataVfsMounted = true;
+        out.storageDeviceName.assign(GetExternalDataVfsDeviceName());
+    }
+}
+
 void BarePlatformWindow::UpdateDisplayMetrics(const keel::bare::FramebufferInfo& fb) noexcept {
     const keel::u32 dpi = fb.effective_dpi();
     const keel::f32 q = keel::clamp(
