@@ -467,7 +467,7 @@ void BarePlatformWindow::InputWorkerLoop() noexcept {
                             keel::as<keel::u32>(ny),
                             m_activeCursor != CursorType::Hidden
                         );
-                    } else {
+                    } else if (!m_gpu3dActive) {
                         m_presenter.MoveCursor(nx, ny);
                     }
                 }
@@ -622,6 +622,49 @@ keel::UniquePtr<ICanvas> BarePlatformWindow::CreateDefaultCanvas() {
     return swCanvas;
 }
 
+keel::UniquePtr<ICanvas> BarePlatformWindow::CreateAlternateCanvas(bool preferCpu) {
+    if (preferCpu) {
+        if (m_gpu3dActive && m_gles3 != nullptr) {
+            m_gles3->gles_flush();
+        }
+        m_gpu3dActive = false;
+        const bool useHwCursor = (m_display != nullptr && m_display->display_caps().has_hw_cursor);
+        m_presenter.SetHardwareCursorEnabled(useHwCursor);
+        if (!useHwCursor) {
+            m_presenter.UpdateCursor(
+                m_input.PointerX(), m_input.PointerY(),
+                m_activeCursor, m_activeCursor != CursorType::Hidden
+            );
+        }
+        auto swCanvas = keel::make_unique<guikit::sw::SwCanvas>(true);
+        StartRenderPool();
+        if (m_renderPoolRunning.load(keel::MemoryOrder::Acquire)) {
+            swCanvas->SetParallelExecutor(&BarePlatformWindow::ParallelTileEntry, this, m_renderWorkerCount + 1u);
+        }
+        keel::bare::console_write("[GUIKIT-BARE] Switched renderer -> SwCanvas (CPU SMP)\n");
+        return swCanvas;
+    }
+
+    if (m_gles3 == nullptr && m_session != nullptr) {
+        if (m_session->gles3_driver() == nullptr) {
+            keel::discard(m_session->ensure_gles3_driver(1u));
+        }
+        m_gles3 = m_session->gles3_driver();
+    }
+    if (m_gles3 == nullptr || !m_gles3->gles_is_initialized()) {
+        return nullptr;
+    }
+    m_gles3->gles_make_current();
+    m_gles3->gles_set_vsync(m_vsync);
+    if (auto glCanvas = guikit::gl::CreateGlEs3Canvas(m_gles3->gles_proc_address_fn(), true)) {
+        m_gpu3dActive = true;
+        m_presenter.SetHardwareCursorEnabled(true);
+        keel::bare::console_write("[GUIKIT-BARE] Switched renderer -> OpenGL ES 3.0 (GPU)\n");
+        return glCanvas;
+    }
+    return nullptr;
+}
+
 void BarePlatformWindow::SetCursor(CursorType cursor) noexcept {
     if (cursor == m_activeCursor) {
         return;
@@ -733,7 +776,8 @@ void BarePlatformWindow::PollDisplayResize(Context& ui) {
         return;
     }
     keel::u32 oldResId = 0u;
-    if (!m_session->poll_display_resize(m_gpu3dActive, oldResId)) {
+    const bool hasGles3 = (m_gles3 != nullptr);
+    if (!m_session->poll_display_resize(hasGles3, oldResId)) {
         return;
     }
     const auto& fb = m_display->display_fb_info();
@@ -746,10 +790,12 @@ void BarePlatformWindow::PollDisplayResize(Context& ui) {
     m_presenter.AttachDisplay(*m_display);
     m_presenter.SetCursorScale(m_dpiScale);
     const bool useHwCur = m_display->display_caps().has_hw_cursor;
-    m_presenter.SetHardwareCursorEnabled(useHwCur);
-    if (m_gpu3dActive && m_gles3 != nullptr) {
+    m_presenter.SetHardwareCursorEnabled(useHwCur || m_gpu3dActive);
+    if (hasGles3) {
         keel::discard(m_gles3->resize_default_framebuffer(oldResId, fb.width, fb.height));
-        m_gles3->gles_make_current();
+        if (m_gpu3dActive) {
+            m_gles3->gles_make_current();
+        }
     }
     if (useHwCur) {
         keel::Array<keel::u32> curImg;
@@ -864,7 +910,7 @@ bool BarePlatformWindow::PumpEvents(Context& ui, bool reactiveMode, keel::i32 sl
                     keel::as<keel::u32>(m_input.PointerY()),
                     m_activeCursor != CursorType::Hidden
                 );
-            } else {
+            } else if (!m_gpu3dActive) {
                 m_presenter.MoveCursor(m_input.PointerX(), m_input.PointerY());
             }
         }

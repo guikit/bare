@@ -41,6 +41,7 @@ public:
     [[nodiscard]] GlProcAddressFn GetGlProcAddressFn() const noexcept override;
 
     [[nodiscard]] keel::UniquePtr<ICanvas> CreateDefaultCanvas() override;
+    [[nodiscard]] keel::UniquePtr<ICanvas> CreateAlternateCanvas(bool preferCpu) override;
     void PresentCpuFramebuffer(
         const keel::u32* pixels,
         keel::u32 width,

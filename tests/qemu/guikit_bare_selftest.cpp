@@ -9,6 +9,7 @@
 #include "guikit/layout/row.hpp"
 #include "guikit/views/image_view.hpp"
 #include "keel/bare/arch.h"
+#include "keel/fs.h"
 #include "keel/math.h"
 #include "keel/number.h"
 #include "keel/static_array.h"
@@ -53,6 +54,14 @@ int main() {
 
     auto* session = guikit::bare::GetActiveSystemSession();
     if (!CheckPass(session != nullptr, "active SystemSession")) return 1;
+    if (session->is_data_mounted()) {
+        keel::bare::console_write("[GUIKIT-BARE] /data mounted on ");
+        keel::bare::console_write(session->block_device_name());
+        if (keel::fs_exists("/data/firmware/i915/adlp_guc_70.bin")) {
+            keel::bare::console_write(" (guc fw present)");
+        }
+        keel::bare::console_write("\n");
+    }
     if (!CheckPass(session->has_framebuffer(), "framebuffer available")) return 1;
     if (!CheckPass(session->display_driver() != nullptr, "DisplayDriver available")) return 1;
 
@@ -231,12 +240,30 @@ void main() {
     keel::discard(app.StepFrame());
     const keel::u64 cmds1 = session->has_virtio_gpu() ? session->virtio_gpu().ctrl_cmd_count() : 0u;
     const keel::u64 t1Ns = keel::monotonic_ns();
+
+    // Live runtime renderer backend toggle verification (F11 path)
+    auto* bareWin = static_cast<guikit::bare::BarePlatformWindow*>(app.GetPlatformWindow());
+    const bool initialGpu = (bareWin != nullptr && bareWin->IsGpu3dActive());
+    bool toggleOk = true;
+    if (bareWin != nullptr) {
+        if (initialGpu) {
+            toggleOk = CheckPass(app.ToggleRendererBackend(), "ToggleRendererBackend GPU -> CPU") && toggleOk;
+            toggleOk = CheckPass(!bareWin->IsGpu3dActive(), "IsGpu3dActive() false after GPU -> CPU") && toggleOk;
+            keel::discard(app.StepFrame());
+            toggleOk = CheckPass(app.ToggleRendererBackend(), "ToggleRendererBackend CPU -> GPU") && toggleOk;
+            toggleOk = CheckPass(bareWin->IsGpu3dActive(), "IsGpu3dActive() true after CPU -> GPU") && toggleOk;
+            keel::discard(app.StepFrame());
+            keel::bare::console_write("[GUIKIT-BARE] ToggleRendererBackend GPU->CPU->GPU OK\n");
+        } else {
+            toggleOk = CheckPass(!app.ToggleRendererBackend(), "ToggleRendererBackend no-op on 2D display") && toggleOk;
+            toggleOk = CheckPass(!bareWin->IsGpu3dActive(), "IsGpu3dActive() stays false on 2D display") && toggleOk;
+        }
+    }
     app.Close();
 
-    bool ok = true;
+    bool ok = toggleOk;
     ok = CheckPass(buttonClicked, "synthetic button click fired") && ok;
 
-    auto* bareWin = static_cast<guikit::bare::BarePlatformWindow*>(app.GetPlatformWindow());
     const bool usingGpu = (bareWin != nullptr && bareWin->IsGpu3dActive());
     if (bareWin) {
         if (usingGpu) {

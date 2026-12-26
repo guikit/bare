@@ -3,16 +3,10 @@
 #if defined(KEEL_FREESTANDING)
 
 #include "keel/bare/arch.h"
-#include "keel/bare/block_cache.h"
-#include "keel/bare/exfat.h"
 #include "keel/bare/framebuffer.h"
 #include "keel/bare/page_alloc.h"
-#include "keel/bare/partition.h"
 #include "keel/bare/sched.h"
 #include "keel/bare/system_session.h"
-#include "keel/bare/usb_msc.h"
-#include "keel/bare/vfs.h"
-#include "keel/format.h"
 
 namespace guikit::bare {
 
@@ -85,87 +79,6 @@ void BareMainThreadEntry(void* arg) noexcept {
     }
 }
 
-struct UsbMscLiveMount {
-    keel::bare::UsbMscDevice msc{};
-    keel::bare::PartitionBlockDevice part{};
-    keel::bare::BlockCache cache{};
-    bool mounted = false;
-
-    bool tryMount(keel::bare::SystemSession& session) noexcept {
-        if (session.is_data_mounted()) {
-            return false;
-        }
-        const auto buses = session.xhci_buses();
-        for (keel::usize bi = 0u; bi < buses.size(); ++bi) {
-            keel::bare::UsbBus* bus = buses[bi];
-            if (bus == nullptr) continue;
-            for (keel::usize di = 0u; di < keel::bare::UsbBus::kMaxDevices; ++di) {
-                const keel::bare::UsbDeviceRecord* dev =
-                    bus->find_by_interface_class(0x08u, keel::u8{0x06u}, keel::u8{0x50u}, di);
-                if (dev == nullptr) break;
-                if (msc.init(*bus, *dev).is_err()) {
-                    msc.shutdown();
-                    continue;
-                }
-                if (msc.block_size() != 512u || msc.block_count() < 8192u) {
-                    msc.shutdown();
-                    continue;
-                }
-                auto ptRes = keel::bare::parse_partitions(msc);
-                if (ptRes.is_err()) {
-                    msc.shutdown();
-                    continue;
-                }
-                bool foundLive = false;
-                keel::u64 firstLba = 0u;
-                keel::u64 partBlocks = 0u;
-                for (keel::usize pi = 0u; pi < ptRes.value().count; ++pi) {
-                    const auto& pe = ptRes.value().entries[pi];
-                    if (pe.name.as_ref() == "KEEL_LIVE") {
-                        firstLba = pe.first_lba;
-                        partBlocks = pe.block_count;
-                        foundLive = true;
-                        break;
-                    }
-                }
-                if (!foundLive) {
-                    msc.shutdown();
-                    continue;
-                }
-                if (part.init(msc, firstLba, partBlocks).is_err() ||
-                    cache.init(part, 64u).is_err()) {
-                    msc.shutdown();
-                    continue;
-                }
-                auto fsRes = keel::bare::ExfatFilesystem::mount(cache);
-                if (fsRes.is_err()) {
-                    msc.shutdown();
-                    continue;
-                }
-                if (keel::bare::kernel_vfs().mount("/data", keel::move(fsRes.value())).is_err()) {
-                    msc.shutdown();
-                    continue;
-                }
-                mounted = true;
-                guikit::bare::SetExternalDataVfsState(true, "USB-MSC");
-                keel::println("[GUIKIT-BARE] Mounted /data from USB-MSC KEEL_LIVE partition");
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void unmount() noexcept {
-        if (!mounted) return;
-        keel::discard(keel::bare::kernel_vfs().sync_all());
-        keel::discard(keel::bare::kernel_vfs().unmount("/data"));
-        keel::discard(cache.flush());
-        msc.shutdown();
-        mounted = false;
-        guikit::bare::SetExternalDataVfsState(false, {});
-    }
-};
-
 } // namespace
 
 extern "C" keel::i32 bare_kernel_main(
@@ -183,8 +96,6 @@ extern "C" keel::i32 bare_kernel_main(
     cfg.init_network = false;
 
     keel::discard(session.init(phys_pages, fb, cfg));
-    UsbMscLiveMount usbLiveMount{};
-    keel::discard(usbLiveMount.tryMount(session));
     guikit::bare::SetActiveSystemSession(&session);
     guikit::bare::RegisterBarePlatform();
 
@@ -214,7 +125,6 @@ extern "C" keel::i32 bare_kernel_main(
     }
 
     guikit::bare::SetActiveSystemSession(nullptr);
-    usbLiveMount.unmount();
     session.shutdown();
     return rc;
 }

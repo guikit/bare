@@ -2,10 +2,18 @@
 #include "guikit/bare.hpp"
 #include "guikit/context.hpp"
 #include "guikit/display/heading.hpp"
+#include "guikit/gl.hpp"
 #include "guikit/layout/column.hpp"
+#include "guikit/layout/scroll_area.hpp"
+#include "guikit/surfaces/card.hpp"
 #include "guikit/sw.hpp"
 #include "keel/array.h"
+#include "keel/bare/intel_gpu.h"
+#include "keel/bare/rockchip_mali_gpu.h"
+#include "keel/bare/rpi_gpu.h"
 #include "keel/io.h"
+#include "keel/md_ref.h"
+#include "keel/static_array.h"
 
 namespace {
 
@@ -734,6 +742,349 @@ void TestWcPresenterSingleBufferFlushDisplayDriver() {
     CheckEq(disp.m_lastH, 14u, "single-buf partial flush H (14)");
 }
 
+void ExerciseRealGlEs3CanvasOnDriver(
+    keel::bare::GlEs3Driver& drv,
+    keel::bare::DisplayDriver& disp,
+    keel::StringRef label
+) {
+    constexpr keel::u32 kW = 256u;
+    constexpr keel::u32 kH = 160u;
+    drv.gles_make_current();
+    auto canvas = guikit::gl::CreateGlEs3Canvas(drv.gles_proc_address_fn(), true);
+    Check(canvas != nullptr, label);
+    if (!canvas) return;
+
+    // 1. Two full Context UI frames with widgets, ScrollArea clip, and Card surface
+    guikit::Context ui;
+    for (keel::u32 frame = 0u; frame < 2u; ++frame) {
+        ui.BeginFrame(guikit::Vec2{keel::as<keel::f32>(kW), keel::as<keel::f32>(kH)}, 1.25f, 1.0f);
+        if (auto col = guikit::Column(ui, {.padding = guikit::Padding::All(8.0f)})) {
+            if (auto card = guikit::Card(ui, {.padding = guikit::Padding::All(6.0f), .clipChildren = true})) {
+                guikit::Heading(ui, {.label = "HW GPU Test", .level = guikit::HeadingLevel::H3});
+                keel::discard(guikit::Button(ui, "OK", {.variant = guikit::UiVariant::Primary}));
+            }
+            if (auto sa = guikit::ScrollArea(ui, {.height = 48.0f})) {
+                keel::discard(guikit::Button(ui, "Inside Scroll"));
+            }
+        }
+        ui.EndFrame(*canvas);
+    }
+
+    // 2. Retained FBO layer bake + draw + invalidate
+    if (auto* retained = canvas->QueryRetainedLayerCanvas()) {
+        guikit::DrawList localCmds;
+        localCmds.PushRoundRect(guikit::Rect(4.0f, 4.0f, 64.0f, 32.0f), 4.0f, guikit::Color(40, 120, 220, 255));
+        const keel::u64 key = 0x12345ULL;
+        const keel::u64 hash = 0x9999ULL;
+        Check(retained->BakeCachedLayer(key, hash, guikit::Vec2{128.0f, 64.0f}, localCmds),
+              "IRetainedLayerCanvas::BakeCachedLayer succeeds");
+        Check(retained->DrawCachedLayer(key, hash, guikit::Rect(8.0f, 8.0f, 128.0f, 64.0f)),
+              "IRetainedLayerCanvas::DrawCachedLayer succeeds");
+        retained->InvalidateCachedLayer(key);
+    }
+
+    // 3. Custom 2D GPU shader pass (2 samplers: dataField + LUT, u_Params[8])
+    keel::Array<keel::f32> fieldBuf;
+    fieldBuf.resize(16u * 16u, 0.5f);
+    keel::StaticArray<keel::u32, 256> lut{};
+    for (keel::usize i = 0u; i < 256u; ++i) {
+        lut[i] = 0xFF000000u | (keel::as<keel::u32>(i) << 16u) | (keel::as<keel::u32>(i) << 8u) | keel::as<keel::u32>(i);
+    }
+    guikit::GpuShaderPassDesc shPass{};
+    shPass.widgetId = 42u;
+    shPass.shader.shaderId = "test.polar.v1";
+    shPass.shader.glslEs2 =
+        "precision highp float;\n"
+        "uniform sampler2D u_DataTex;\n"
+        "uniform sampler2D u_LutTex;\n"
+        "uniform vec4 u_Params[8];\n"
+        "varying vec2 v_uv;\n"
+        "void main() {\n"
+        "    float v = texture2D(u_DataTex, v_uv).r;\n"
+        "    vec4 c = texture2D(u_LutTex, vec2(clamp(v + u_Params[0].x, 0.0, 1.0), 0.5));\n"
+        "    gl_FragColor = vec4(c.rgb, 1.0);\n"
+        "}\n";
+    shPass.plotRect = guikit::Rect(0.0f, 0.0f, 128.0f, 96.0f);
+    shPass.clipRect = shPass.plotRect;
+    shPass.dataField = keel::MdRef<keel::f32, 2>(fieldBuf.as_ref(), keel::StaticArray<keel::usize, 2>{16u, 16u});
+    shPass.fullGeneration = 1u;
+    shPass.lutAbgr256 = keel::ArrayRef<keel::u32>(lut.data(), lut.size());
+    shPass.params[0] = guikit::GpuFloat4{0.1f, 0.0f, 0.0f, 1.0f};
+    canvas->Begin(kW, kH, 1.0f);
+    Check(canvas->DrawGpuShaderPass(shPass), "DrawGpuShaderPass succeeds");
+
+    // 4. Hardware 3D scene pass (indexed opaque triangle + line)
+    const guikit::Vertex3D verts[3] = {
+        {guikit::Vec2{40.0f, 20.0f}, 0.2f, guikit::Color(255, 80, 60, 255)},
+        {guikit::Vec2{120.0f, 20.0f}, 0.5f, guikit::Color(60, 255, 80, 255)},
+        {guikit::Vec2{80.0f, 100.0f}, 0.8f, guikit::Color(60, 120, 255, 255)},
+    };
+    const keel::u32 idx[3] = {0u, 1u, 2u};
+    const guikit::Line3D lines[1] = {
+        {guikit::Vec2{20.0f, 20.0f}, guikit::Vec2{140.0f, 100.0f}, 0.1f, 0.9f, 2.0f, guikit::Color(255, 255, 0, 255)},
+    };
+    guikit::Scene3DPassDesc s3d{};
+    s3d.viewportRect = guikit::Rect(0.0f, 0.0f, 160.0f, 120.0f);
+    s3d.opaqueVertices = keel::ArrayRef<guikit::Vertex3D>(verts, 3u);
+    s3d.opaqueIndices = keel::ArrayRef<keel::u32>(idx, 3u);
+    s3d.lines = keel::ArrayRef<guikit::Line3D>(lines, 1u);
+    canvas->DrawScene3D(s3d);
+    canvas->End();
+
+    // 5. Direct glScissor top-left Y-conversion + scissored glClear + RGBA8 FBO vs BGRA8 scanout + glViewport isolation
+    using EnableFn = void(*)(keel::u32);
+    using DisableFn = void(*)(keel::u32);
+    using ScissorFn = void(*)(keel::i32, keel::i32, keel::i32, keel::i32);
+    using ViewportFn = void(*)(keel::i32, keel::i32, keel::i32, keel::i32);
+    using ClearColorFn = void(*)(keel::f32, keel::f32, keel::f32, keel::f32);
+    using ClearFn = void(*)(keel::u32);
+    using GetErrFn = keel::u32(*)();
+    using GenFn = void(*)(keel::i32, keel::u32*);
+    using DelFn = void(*)(keel::i32, const keel::u32*);
+    using BindFn = void(*)(keel::u32, keel::u32);
+    using TexImgFn = void(*)(keel::u32, keel::i32, keel::i32, keel::i32, keel::i32, keel::i32, keel::u32, keel::u32, const void*);
+    using FbTexFn = void(*)(keel::u32, keel::u32, keel::u32, keel::u32, keel::i32);
+    using CheckFbFn = keel::u32(*)(keel::u32);
+    using BlitFbFn = void(*)(keel::i32, keel::i32, keel::i32, keel::i32, keel::i32, keel::i32, keel::i32, keel::i32, keel::u32, keel::u32);
+    const auto fnEnable = reinterpret_cast<EnableFn>(drv.resolve_proc("glEnable"));
+    const auto fnDisable = reinterpret_cast<DisableFn>(drv.resolve_proc("glDisable"));
+    const auto fnScissor = reinterpret_cast<ScissorFn>(drv.resolve_proc("glScissor"));
+    const auto fnViewport = reinterpret_cast<ViewportFn>(drv.resolve_proc("glViewport"));
+    const auto fnClearColor = reinterpret_cast<ClearColorFn>(drv.resolve_proc("glClearColor"));
+    const auto fnClear = reinterpret_cast<ClearFn>(drv.resolve_proc("glClear"));
+    const auto fnGetError = reinterpret_cast<GetErrFn>(drv.resolve_proc("glGetError"));
+    const auto fnGenTextures = reinterpret_cast<GenFn>(drv.resolve_proc("glGenTextures"));
+    const auto fnDelTextures = reinterpret_cast<DelFn>(drv.resolve_proc("glDeleteTextures"));
+    const auto fnBindTexture = reinterpret_cast<BindFn>(drv.resolve_proc("glBindTexture"));
+    const auto fnTexImage2D = reinterpret_cast<TexImgFn>(drv.resolve_proc("glTexImage2D"));
+    const auto fnGenFbos = reinterpret_cast<GenFn>(drv.resolve_proc("glGenFramebuffers"));
+    const auto fnDelFbos = reinterpret_cast<DelFn>(drv.resolve_proc("glDeleteFramebuffers"));
+    const auto fnBindFbo = reinterpret_cast<BindFn>(drv.resolve_proc("glBindFramebuffer"));
+    const auto fnFbTex2D = reinterpret_cast<FbTexFn>(drv.resolve_proc("glFramebufferTexture2D"));
+    const auto fnCheckFb = reinterpret_cast<CheckFbFn>(drv.resolve_proc("glCheckFramebufferStatus"));
+    const auto fnBlitFb = reinterpret_cast<BlitFbFn>(drv.resolve_proc("glBlitFramebuffer"));
+    Check(fnEnable && fnDisable && fnScissor && fnViewport && fnClearColor && fnClear && fnGetError &&
+          fnGenTextures && fnDelTextures && fnBindTexture && fnTexImage2D &&
+          fnGenFbos && fnDelFbos && fnBindFbo && fnFbTex2D && fnCheckFb && fnBlitFb,
+          "GL scissor/clear/FBO/viewport procs present");
+    if (fnEnable && fnDisable && fnScissor && fnViewport && fnClearColor && fnClear && fnGetError &&
+        fnGenTextures && fnDelTextures && fnBindTexture && fnTexImage2D &&
+        fnGenFbos && fnDelFbos && fnBindFbo && fnFbTex2D && fnCheckFb && fnBlitFb) {
+        fnDisable(0x0C11u); // GL_SCISSOR_TEST
+        fnClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+        fnClear(0x00004000u); // GL_COLOR_BUFFER_BIT
+
+        // OpenGL bottom-left scissor [16..48) x [160-48..160-16) => top-left rows [16..48), cols [16..48)
+        fnEnable(0x0C11u);
+        fnScissor(16, keel::as<keel::i32>(kH) - 48, 32, 32);
+        fnClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+        fnClear(0x00004000u);
+        fnDisable(0x0C11u);
+
+        const keel::ByteRef back = disp.scanout_bytes(disp.back_scanout_index());
+        const keel::u32 pitchPx = disp.display_fb_info().pitch_bytes / 4u;
+        const auto* px = reinterpret_cast<const keel::u32*>(back.data());
+        CheckEq(px[24u * pitchPx + 24u], 0xFFFF0000u, "scissored top-left interior (24,24) is BGRA8 red");
+        CheckEq(px[(kH - 24u) * pitchPx + 24u], 0xFF0000FFu, "bottom-left mirror (24,136) stayed blue");
+        CheckEq(px[8u * pitchPx + 8u], 0xFF0000FFu, "outside scissor (8,8) stayed blue");
+
+        // Offscreen GL_RGBA8 FBO clear + glViewport(10, 10, 64, 32) isolation test
+        keel::u32 fbo = 0u;
+        keel::u32 tex = 0u;
+        fnGenTextures(1, &tex);
+        fnBindTexture(0x0DE1u, tex); // GL_TEXTURE_2D
+        fnTexImage2D(0x0DE1u, 0, 0x8058, 64, 32, 0, 0x1908u, 0x1401u, nullptr); // GL_RGBA8
+        fnGenFbos(1, &fbo);
+        fnBindFbo(0x8D40u, fbo); // GL_FRAMEBUFFER
+        fnFbTex2D(0x8D40u, 0x8CE0u, 0x0DE1u, tex, 0); // GL_COLOR_ATTACHMENT0
+        CheckEq(fnCheckFb(0x8D40u), 0x8CD5u, "GL_RGBA8 FBO is complete");
+        fnViewport(10, 10, 64, 32);
+        fnClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+        fnClear(0x00004000u);
+
+        // Blit raw bytes from RGBA8 FBO into FBO 0 (BGRA8 scanout) to inspect stored FBO channel order
+        fnBindFbo(0x8CA8u, fbo); // GL_READ_FRAMEBUFFER
+        fnBindFbo(0x8CA9u, 0u);  // GL_DRAW_FRAMEBUFFER
+        fnBlitFb(0, 0, 16, 16, 0, 0, 16, 16, 0x00004000u, 0x2600u);
+        CheckEq(px[4u * pitchPx + 4u], 0xFF0000FFu, "GL_RGBA8 FBO red stored as RGBA8 (0xFF0000FF)");
+
+        // Switch back to FBO 0: glViewport(10, 10, 64, 32) on FBO must not shrink FBO 0 clear bounds
+        fnBindFbo(0x8D40u, 0u);
+        fnClearColor(0.0f, 1.0f, 0.0f, 1.0f);
+        fnClear(0x00004000u);
+        CheckEq(px[150u * pitchPx + 250u], 0xFF00FF00u, "FBO 0 (250,150) cleared after smaller FBO glViewport");
+
+        fnDelFbos(1, &fbo);
+        fnDelTextures(1, &tex);
+        CheckEq(fnGetError(), 0u, "glGetError() == 0");
+    }
+
+    drv.gles_swap_buffers();
+}
+
+void TestGlEs3CanvasOnAllHardwareDrivers() {
+    class TestMmioIo final : public keel::bare::GpuMmioIo {
+    public:
+        keel::Array<keel::u8> regs{};
+        explicit TestMmioIo(keel::usize sz = 0x10000u) { regs.resize(sz, keel::u8{0}); }
+        keel::u32 read32(keel::usize offset) const noexcept override {
+            if (offset == 0x0134u) return m_bfc;
+            if (offset == 0x0138u) return m_rfc;
+            if (offset == 0x0028u) return 1u << 4;
+            if (offset == 0x0C40u) return 1u;
+            if (offset == 0x0D84u || offset == 0x130044u || offset == 0x0D88u) return 1u;
+            if (offset == 0xC5108u) return 1u << 10; // GMBUS2 NAK (no EDID)
+            if (offset == 0x70040u || offset == 0x71040u) return ++m_frm;
+            if (offset == 0x120040u) return 0xFFFFFFFFu;
+            if (offset == 0x020A0u || offset == 0x040A0u) return 0xFFFFFFFFu;
+            if (offset == 0x0D004u || offset == 0x0D00Cu) return 0x000000FFu;
+            if (offset + 4u > regs.size()) return 0u;
+            keel::u32 v = 0u;
+            keel::mem_copy(&v, regs.data() + offset, 4u);
+            return v;
+        }
+        void write32(keel::usize offset, keel::u32 value) noexcept override {
+            if (offset == 0x0118u) ++m_bfc;
+            if (offset == 0x011Cu) ++m_rfc;
+            if (offset == 0x7019Cu || offset == 0x7119Cu) ++m_frm;
+            if (offset == 0x0D000u || offset == 0x0D008u) {
+                keel::u32 ack = value & 0xFFFFu;
+                const keel::usize ackOff = offset + 4u;
+                if (ackOff + 4u <= regs.size()) keel::mem_copy(regs.data() + ackOff, &ack, 4u);
+            }
+            if (offset + 4u <= regs.size()) keel::mem_copy(regs.data() + offset, &value, 4u);
+        }
+        void udelay(keel::u32) const noexcept override {}
+        keel::usize window_size() const noexcept override { return regs.size(); }
+    private:
+        keel::u32 m_bfc = 0u;
+        keel::u32 m_rfc = 0u;
+        mutable keel::u32 m_frm = 1u;
+    };
+
+    constexpr keel::usize kPoolPages = 12288u; // 48 MiB for 2048x2048 atlases + 1 MiB VBO ring + FBOs
+    constexpr keel::usize kBmWords = keel::bare::PageBitmapAllocator::required_bitmap_words(kPoolPages);
+    keel::Array<keel::u8> backing;
+    backing.resize(kPoolPages * keel::bare::PageBitmapAllocator::kPageSize, keel::u8{0});
+    keel::Array<keel::u64> bitmap;
+    bitmap.resize(kBmWords, 0u);
+    const keel::u64 rawAddr = keel::as<keel::u64>(reinterpret_cast<keel::usize>(backing.data()));
+    const keel::u64 alignedAddr = keel::bare::align_up_page_u64(rawAddr);
+    const keel::usize usablePages = (alignedAddr == rawAddr) ? kPoolPages : (kPoolPages - 1u);
+    keel::bare::PageBitmapAllocator pages;
+    Check(pages.init(alignedAddr, usablePages, bitmap.as_mut_ref()).is_ok(), "48 MiB GPU test pool init");
+    const keel::usize freeStart = pages.free_pages();
+
+    // 1. Intel Gen9 (Skylake 0x1916)
+    {
+        TestMmioIo mmio(0x1000000u);
+        mmio.write32(0x70180u, 1u << 31);
+        mmio.write32(0x70190u, ((160u - 1u) << 16) | (256u - 1u));
+        mmio.write32(0x70188u, (256u * 4u) / 64u);
+        keel::bare::IntelGpuDevice gpu;
+        keel::bare::IntelGpuInitOptions opts{};
+        opts.pref_width = 256u; opts.pref_height = 160u; opts.scanout_buffers = 2u; opts.enable_3d = true;
+        Check(gpu.init_mmio(pages, mmio, {}, 0u, 0x1916u, opts).is_ok(), "Intel Gen9 init for GlEs3Canvas");
+        keel::bare::IntelGlEs3Context ctx;
+        Check(ctx.init(pages, gpu).is_ok(), "Intel Gen9 GLES3 init");
+        ExerciseRealGlEs3CanvasOnDriver(ctx, gpu, "GlEs3Canvas on Intel Gen9");
+        Check(ctx.draw_submit_count() >= 4u, "Intel Gen9 draw_submit_count >= 4");
+        ctx.shutdown();
+        gpu.shutdown();
+    }
+    CheckEq(pages.free_pages(), freeStart, "Intel Gen9 zero page leaks");
+
+    // 2. Intel Gen12 Xe (Alder Lake 0x46A6 with GuC firmware blob)
+    {
+        TestMmioIo mmio(0x1000000u);
+        const keel::u8 fakeGuc[128]{1u, 2u, 3u, 4u};
+        keel::bare::IntelGpuDevice gpu;
+        keel::bare::IntelGpuInitOptions opts{};
+        opts.pref_width = 256u; opts.pref_height = 160u; opts.scanout_buffers = 2u; opts.enable_3d = true;
+        opts.guc_firmware_blob = keel::ByteRef(fakeGuc, sizeof(fakeGuc));
+        Check(gpu.init_mmio(pages, mmio, {}, 0u, 0x46A6u, opts).is_ok(), "Intel Gen12 Xe init for GlEs3Canvas");
+        keel::bare::IntelGlEs3Context ctx;
+        Check(ctx.init(pages, gpu).is_ok(), "Intel Gen12 Xe GLES3 init");
+        ExerciseRealGlEs3CanvasOnDriver(ctx, gpu, "GlEs3Canvas on Intel Gen12 Xe");
+        Check(ctx.draw_submit_count() >= 4u, "Intel Gen12 Xe draw_submit_count >= 4");
+        ctx.shutdown();
+        gpu.shutdown();
+    }
+    CheckEq(pages.free_pages(), freeStart, "Intel Gen12 Xe zero page leaks");
+
+    // 3. Raspberry Pi 4 (BCM2711 HVS4 + V3D 4.2)
+    {
+        TestMmioIo hvsMmio(0x10000u), pvMmio(0x1000u), v3dHub(0x10000u), v3dCore(0x10000u);
+        keel::bare::RpiHvsDisplayDevice hvs;
+        keel::bare::V3dDevice v3d;
+        Check(hvs.init_mmio(pages, hvsMmio, &pvMmio, 256u, 160u, false, 2u).is_ok(), "RPi4 HVS init");
+        Check(v3d.init_mmio(pages, v3dHub, v3dCore, 42u).is_ok(), "RPi4 V3D 4.2 init");
+        keel::bare::V3dGlEs3Context ctx;
+        Check(ctx.init(pages, v3d, &hvs).is_ok(), "RPi4 V3D 4.2 GLES3 init");
+        ExerciseRealGlEs3CanvasOnDriver(ctx, hvs, "GlEs3Canvas on RPi4 V3D 4.2");
+        Check(ctx.draw_submit_count() > 0u, "RPi4 V3D 4.2 draw_submit_count > 0");
+        ctx.shutdown();
+        v3d.shutdown();
+        hvs.shutdown();
+    }
+    CheckEq(pages.free_pages(), freeStart, "RPi4 V3D 4.2 zero page leaks");
+
+    // 4. Raspberry Pi 5 (BCM2712 HVS5 + V3D 7.1)
+    {
+        TestMmioIo hvsMmio(0x10000u), pvMmio(0x1000u), v3dHub(0x10000u), v3dCore(0x10000u);
+        keel::bare::RpiHvsDisplayDevice hvs;
+        keel::bare::V3dDevice v3d;
+        Check(hvs.init_mmio(pages, hvsMmio, &pvMmio, 256u, 160u, true, 2u).is_ok(), "RPi5 HVS init");
+        Check(v3d.init_mmio(pages, v3dHub, v3dCore, 71u).is_ok(), "RPi5 V3D 7.1 init");
+        keel::bare::V3dGlEs3Context ctx;
+        Check(ctx.init(pages, v3d, &hvs).is_ok(), "RPi5 V3D 7.1 GLES3 init");
+        ExerciseRealGlEs3CanvasOnDriver(ctx, hvs, "GlEs3Canvas on RPi5 V3D 7.1");
+        Check(ctx.draw_submit_count() > 0u, "RPi5 V3D 7.1 draw_submit_count > 0");
+        ctx.shutdown();
+        v3d.shutdown();
+        hvs.shutdown();
+    }
+    CheckEq(pages.free_pages(), freeStart, "RPi5 V3D 7.1 zero page leaks");
+
+    // 5. ARM Mali Bifrost G52 (Job Manager)
+    {
+        TestMmioIo vopMmio(0x10000u), maliMmio(0x10000u);
+        vopMmio.write32(0x0C00u, 1u);
+        keel::bare::RkVop2DisplayDevice vop;
+        keel::bare::MaliDevice mali;
+        Check(vop.init_mmio(pages, vopMmio, nullptr, nullptr, false, 256u, 160u, 2u).is_ok(), "VOP2 init (Bifrost)");
+        Check(mali.init_mmio(pages, maliMmio, keel::bare::MaliArch::BifrostG52).is_ok(), "Mali Bifrost G52 init");
+        keel::bare::MaliGlEs3Context ctx;
+        Check(ctx.init(pages, mali, &vop).is_ok(), "Mali Bifrost G52 GLES3 init");
+        ExerciseRealGlEs3CanvasOnDriver(ctx, vop, "GlEs3Canvas on Mali Bifrost G52");
+        Check(ctx.draw_submit_count() > 0u, "Mali Bifrost G52 draw_submit_count > 0");
+        ctx.shutdown();
+        mali.shutdown();
+        vop.shutdown();
+    }
+    CheckEq(pages.free_pages(), freeStart, "Mali Bifrost G52 zero page leaks");
+
+    // 6. ARM Mali Valhall G610 (CSF firmware)
+    {
+        TestMmioIo vopMmio(0x10000u), maliMmio(0x10000u);
+        vopMmio.write32(0x0C00u, 1u);
+        const keel::u8 fakeCsf[64]{1u, 2u, 3u, 4u};
+        keel::bare::RkVop2DisplayDevice vop;
+        keel::bare::MaliDevice mali;
+        Check(vop.init_mmio(pages, vopMmio, nullptr, nullptr, false, 256u, 160u, 2u).is_ok(), "VOP2 init (Valhall)");
+        Check(mali.init_mmio(pages, maliMmio, keel::bare::MaliArch::ValhallG610, keel::ByteRef(fakeCsf, sizeof(fakeCsf))).is_ok(),
+              "Mali Valhall G610 init");
+        keel::bare::MaliGlEs3Context ctx;
+        Check(ctx.init(pages, mali, &vop).is_ok(), "Mali Valhall G610 GLES3 init");
+        ExerciseRealGlEs3CanvasOnDriver(ctx, vop, "GlEs3Canvas on Mali Valhall G610");
+        Check(ctx.draw_submit_count() > 0u, "Mali Valhall G610 draw_submit_count > 0");
+        ctx.shutdown();
+        mali.shutdown();
+        vop.shutdown();
+    }
+    CheckEq(pages.free_pages(), freeStart, "Mali Valhall G610 zero page leaks");
+}
+
 } // namespace
 
 int main() {
@@ -747,8 +1098,9 @@ int main() {
     TestWcPresenterHardwareCursorAndRasterize64();
     TestWcPresenterDoubleBufferedDisplayDriver();
     TestWcPresenterSingleBufferFlushDisplayDriver();
+    TestGlEs3CanvasOnAllHardwareDrivers();
     if (g_failures == 0) {
-        keel::println("[PASS] test_bare_platform (10/10 tests)");
+        keel::println("[PASS] test_bare_platform (11/11 tests)");
         return 0;
     }
     keel::eprintln("[FAIL] test_bare_platform: {} failure(s)", g_failures);
