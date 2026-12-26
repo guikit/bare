@@ -9,6 +9,7 @@
 #include "guikit/layout/row.hpp"
 #include "guikit/views/image_view.hpp"
 #include "keel/bare/arch.h"
+#include "keel/format.h"
 #include "keel/fs.h"
 #include "keel/math.h"
 #include "keel/number.h"
@@ -324,6 +325,62 @@ void main() {
     };
     ok = CheckPass(bandHasVariation(24u, 96u), "top UI band preserved across multi-flush") && ok;
     ok = CheckPass(bandHasVariation(140u, 320u), "lower UI/canvas band contains varied content") && ok;
+
+    if (keel::bare::boot_cmdline().find("test_laptop=1") != keel::kInvalidIndex) {
+        // Storage check
+        ok = CheckPass(session->is_data_mounted(), "laptop /data mounted") && ok;
+        ok = CheckPass(keel::fs_exists("/data/welcome.txt"), "laptop /data/welcome.txt exists") && ok;
+        if (session->is_data_mounted()) {
+            keel::bare::console_write("[GUIKIT-BARE] Laptop Storage OK: ");
+            keel::bare::console_write(session->block_device_name());
+            keel::bare::console_write("\n");
+        }
+
+        // Audio check
+        const keel::Error audioErr = session->ensure_audio_driver();
+        keel::bare::AudioDriver* audio = session->audio_driver();
+        ok = CheckPass(audioErr.is_ok() && audio != nullptr, "laptop audio driver initialized") && ok;
+        if (audio != nullptr) {
+            const keel::Error startErr = audio->start();
+            ok = CheckPass(startErr.is_ok(), "laptop audio start") && ok;
+            if (startErr.is_ok()) {
+                keel::StaticArray<keel::f32, 256> silence{};
+                const keel::usize written = audio->write_playback_f32(
+                    keel::ArrayRef<keel::f32>(silence.data(), silence.size()));
+                audio->poll_service();
+                ok = CheckPass(written > 0u, "laptop audio write_playback_f32") && ok;
+                audio->stop();
+            }
+            keel::bare::console_write("[GUIKIT-BARE] Laptop Audio OK: ");
+            keel::bare::console_write(audio->backend_name());
+            keel::bare::console_write(" codec=");
+            keel::bare::console_write(audio->codec_name());
+            keel::bare::console_write("\n");
+        }
+
+        // Network check
+        const bool netUp = session->poll_network_hotplug(3000u);
+        ok = CheckPass(netUp && session->is_network_up(), "laptop NIC up with DHCP") && ok;
+        if (session->is_network_up()) {
+            keel::bare::console_write("[GUIKIT-BARE] Laptop NIC OK: ");
+            keel::bare::console_write(session->nic_name());
+            keel::bare::console_write(" ip=");
+            keel::bare::console_write(session->ip_string());
+            keel::bare::console_write("\n");
+        }
+
+        // Input / Power telemetry check
+        const auto tel = session->laptop_telemetry();
+        keel::FixedString<128> pwrLine{};
+        keel::format_into(pwrLine,
+                          "[GUIKIT-BARE] Laptop Input/Power OK: mouse={} touchpads={} mhz={} temp={}C bl={}%\n",
+                          session->ps2_mouse().is_present() ? "yes" : "no",
+                          session->i2c_touchpad_count(),
+                          tel.cpu_freq_mhz,
+                          tel.cpu_temp_c,
+                          tel.backlight_percent);
+        keel::bare::console_write(pwrLine.as_ref());
+    }
 
     if (!ok) {
         keel::bare::console_write("[GUIKIT-BARE] UI SELFTEST FAILED\n");

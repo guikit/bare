@@ -47,6 +47,13 @@ struct LiveWorkstationState {
     keel::u64 specGen = 1u;
     keel::u32 specHead = 0u;
 
+    // Audio synth output state
+    bool audioPlaying = false;
+    keel::f32 audioPhase = 0.0f;
+    keel::u64 lastAudioFeedNs = 0u;
+    keel::f32 backlightPct = 100.0f;
+    keel::u8 appliedBacklightPct = 100u;
+
     // Storage & editor tab state
     keel::String editorText = keel::String::from(
         "# GuiKit Bare-Metal Workstation\n"
@@ -130,6 +137,43 @@ struct LiveWorkstationState {
         ++specGen;
     }
 
+    void PumpAudio(keel::bare::AudioDriver* audio, keel::u64 nowNs) noexcept {
+        if (!audioPlaying || !audio || !audio->is_running()) return;
+        const keel::u32 sr = (audio->sample_rate() >= 8000u) ? audio->sample_rate() : 48000u;
+        keel::usize targetFrames = 1024u;
+        if (lastAudioFeedNs != 0u && nowNs > lastAudioFeedNs) {
+            const keel::f32 dt = keel::clamp(keel::as<keel::f32>(nowNs - lastAudioFeedNs) * 1e-9f, 0.0f, 0.04f);
+            targetFrames = keel::as<keel::usize>(keel::round_i32(dt * keel::as<keel::f32>(sr)));
+            if (targetFrames < 128u) targetFrames = 128u;
+            if (targetFrames > 2048u) targetFrames = 2048u;
+        }
+        lastAudioFeedNs = nowNs;
+        const keel::f32 phaseInc = freqHz / keel::as<keel::f32>(sr);
+        const keel::f32 gain = amp * 0.35f;
+        const keel::f32 twoPi = 6.2831853f;
+        keel::StaticArray<keel::f32, 2048u * 2u> pcm{};
+        for (keel::usize f = 0u; f < targetFrames; ++f) {
+            const keel::f32 p = audioPhase;
+            keel::f32 s = 0.0f;
+            if (waveformMode == 0u) {
+                s = keel::sin(twoPi * p);
+            } else if (waveformMode == 1u) {
+                s = (p < 0.5f) ? 1.0f : -1.0f;
+            } else if (waveformMode == 2u) {
+                s = 2.0f * p - 1.0f;
+            } else {
+                s = keel::sin(twoPi * (p + 0.35f * p * p));
+            }
+            const keel::f32 sample = keel::clamp(s * gain + NextNoise() * noise * 0.25f, -0.95f, 0.95f);
+            pcm[f * 2u + 0u] = sample;
+            pcm[f * 2u + 1u] = sample;
+            audioPhase += phaseInc;
+            if (audioPhase >= 1.0f) audioPhase -= keel::floor(audioPhase);
+        }
+        keel::discard(audio->write_playback_f32(keel::ArrayRef<keel::f32>(pcm.data(), targetFrames * 2u)));
+        audio->poll_service();
+    }
+
     void RefreshDir() {
         dirEntries.clear();
         const auto err = keel::fs_read_dir("/data", [&](const keel::DirEntry& e) -> bool {
@@ -189,6 +233,14 @@ int main() {
     } else {
         st.fsStatus = "RAM mode (no NVMe /data)";
     }
+    if (session) {
+        keel::discard(session->ensure_audio_driver());
+        st.backlightPct = keel::as<keel::f32>(session->laptop_telemetry().backlight_percent);
+        st.appliedBacklightPct = session->laptop_telemetry().backlight_percent;
+        if (keel::bare::boot_cmdline().find("net=1") != keel::kInvalidIndex) {
+            keel::discard(session->poll_network_hotplug(2000u));
+        }
+    }
 
     keel::discard(app.Run([&](guikit::Context& ui) {
         const keel::u64 nowNs = keel::monotonic_ns();
@@ -200,6 +252,9 @@ int main() {
             st.lastFpsNs = nowNs;
         }
         st.StepDsp(0.016f);
+        if (session && st.audioPlaying) {
+            st.PumpAudio(session->audio_driver(), nowNs);
+        }
         if (st.autoSpin) {
             st.yawDeg += 0.7f;
             if (st.yawDeg >= 360.0f) st.yawDeg -= 360.0f;
@@ -253,6 +308,34 @@ int main() {
                 keel::discard(guikit::Slider(ui, st.freqHz, 60.0f, 1800.0f, {.textLeft = "Freq", .valueFormat = "{:.0f} Hz"}));
                 keel::discard(guikit::Slider(ui, st.amp, 0.05f, 1.0f, {.textLeft = "Amp", .valueFormat = "{:.2f}"}));
                 keel::discard(guikit::Slider(ui, st.noise, 0.0f, 0.45f, {.textLeft = "Noise", .valueFormat = "{:.2f}"}));
+                if (guikit::Button(ui, st.audioPlaying ? "Mute Audio" : "Play Audio",
+                                   {.style = st.audioPlaying ? guikit::ButtonStyle::Soft : guikit::ButtonStyle::Solid,
+                                    .variant = st.audioPlaying ? guikit::UiVariant::Warning : guikit::UiVariant::Primary})) {
+                    if (session) {
+                        if (!st.audioPlaying) {
+                            if (!session->audio_driver()) {
+                                keel::discard(session->ensure_audio_driver());
+                            }
+                            if (auto* ad = session->audio_driver()) {
+                                if (ad->start().is_ok()) {
+                                    st.audioPlaying = true;
+                                    st.lastAudioFeedNs = 0u;
+                                }
+                            }
+                        } else {
+                            if (auto* ad = session->audio_driver()) {
+                                ad->stop();
+                            }
+                            st.audioPlaying = false;
+                        }
+                    }
+                }
+                if (session && session->audio_driver()) {
+                    guikit::Text(ui, ui.Format("Out: {} ({})", session->audio_driver()->backend_name(), session->audio_name()),
+                                 {.role = guikit::TextRole::BodySmall, .variant = guikit::UiVariant::Success});
+                } else {
+                    guikit::Text(ui, "Out: No Audio Device", {.role = guikit::TextRole::BodySmall, .variant = guikit::UiVariant::Info});
+                }
                 keel::discard(guikit::LevelMeter(ui, keel::ArrayRef<keel::f32>(st.meterDb.data(), kChannelCount), -48.0f, 0.0f,
                                                  {.orientation = guikit::Orientation::Vertical, .height = guikit::AxisSize::Fixed(180.0f)}));
             }
@@ -354,17 +437,46 @@ int main() {
                     guikit::Text(ui, ui.Format("PCIe Devices: {}", session->pcie_device_count()));
                     guikit::Text(ui, ui.Format("xHCI Buses: {} | Total IRQs: {}",
                                                session->xhci_bus_count(), session->total_xhci_irqs()));
-                    guikit::Text(ui, ui.Format("PS/2 Keyboard: {}",
-                                               session->ps2_keyboard().is_present() ? "Present" : "Not present"));
+                    guikit::Text(ui, ui.Format("PS/2 Keyboard: {} | AUX Mouse: {}",
+                                               session->ps2_keyboard().is_present() ? "Present" : "No",
+                                               session->ps2_mouse().is_present() ? "Present" : "No"));
+                    guikit::Text(ui, ui.Format("I2C-HID Touchpads: {}",
+                                               session->i2c_touchpad_count()));
+                    guikit::Text(ui, ui.Format("Audio: {}",
+                                               session->audio_driver() ? session->audio_name() : keel::StringRef("None")));
+                    const auto tlm = session->laptop_telemetry();
+                    guikit::Text(ui, ui.Format("CPU: {} MHz | Temp: {} C | Backlight: {}%",
+                                               tlm.cpu_freq_mhz, tlm.cpu_temp_c, tlm.backlight_percent));
                     guikit::Text(ui, ui.Format("Storage (/data): {} ({})",
                                                session->is_data_mounted() ? "Mounted" : "Not mounted",
                                                session->block_device_name()));
-                    guikit::Text(ui, ui.Format("Network: {} {}",
+                    guikit::Text(ui, ui.Format("Network: {} ({}) {}",
                                                session->is_network_up() ? "UP" : "Offline",
+                                               session->nic_name(),
                                                session->ip_string()));
                     if (guikit::Button(ui, "Rescan USB Hot-Plug", {.variant = guikit::UiVariant::Primary})) {
                         const auto hp = session->poll_usb_hotplug();
+                        if (!session->audio_driver()) {
+                            keel::discard(session->ensure_audio_driver());
+                        }
                         st.fsStatus = keel::format_small<128>("USB rescan: +{} -{}", hp.added, hp.removed);
+                    }
+                    if (!session->is_network_up()) {
+                        if (guikit::Button(ui, "Connect Network (DHCP)", {.style = guikit::ButtonStyle::Soft})) {
+                            const bool ok = session->poll_network_hotplug(2000u);
+                            st.fsStatus = ok ? "Network connected" : "No link / DHCP failed";
+                        }
+                    }
+                    {
+                        auto pwrRow = guikit::Row(ui, {.gap = 8.0f});
+                        if (guikit::Button(ui, "Reboot", {.style = guikit::ButtonStyle::Soft})) {
+                            session->sync_storage();
+                            keel::bare::system_reboot();
+                        }
+                        if (guikit::Button(ui, "Power Off", {.style = guikit::ButtonStyle::Soft, .variant = guikit::UiVariant::Danger})) {
+                            session->sync_storage();
+                            keel::bare::system_power_off();
+                        }
                     }
                     guikit::Text(ui, st.fsStatus.as_ref(), {.role = guikit::TextRole::BodySmall, .variant = guikit::UiVariant::Info});
                 }
@@ -396,6 +508,15 @@ int main() {
                     }
                     guikit::ProgressBar(ui, keel::as<keel::f64>(keel::clamp(st.fps / 60.0f, 0.0f, 1.0f)), 0.0, 1.0,
                                         {.showValue = false, .variant = guikit::UiVariant::Success});
+                    if (disp != nullptr) {
+                        if (guikit::Slider(ui, st.backlightPct, 10.0f, 100.0f, {.textLeft = "Backlight", .valueFormat = "{:.0f}%"})) {
+                            const keel::u8 targetBl = keel::as<keel::u8>(keel::clamp(keel::round_i32(st.backlightPct), 10, 100));
+                            if (targetBl != st.appliedBacklightPct) {
+                                keel::discard(const_cast<keel::bare::DisplayDriver*>(disp)->display_set_backlight_percent(targetBl));
+                                st.appliedBacklightPct = targetBl;
+                            }
+                        }
+                    }
                 }
             }
         } else {

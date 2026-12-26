@@ -436,7 +436,7 @@ void BarePlatformWindow::InputWorkerLoop() noexcept {
             const keel::usize nk = m_session->poll_usb_keyboards(keyEvents.as_mut_ref());
 
             keel::StaticArray<keel::bare::UsbPointerEvent, 16> ptrEvents{};
-            const keel::usize np = m_session->poll_usb_pointers(ptrEvents.as_mut_ref());
+            const keel::usize np = m_session->poll_pointers(ptrEvents.as_mut_ref());
 
             bool hotplugChanged = false;
             if (nowNs - m_lastHotplugNs >= 250000000ULL) {
@@ -885,7 +885,7 @@ bool BarePlatformWindow::PumpEvents(Context& ui, bool reactiveMode, keel::i32 sl
             }
 
             keel::StaticArray<keel::bare::UsbPointerEvent, 16> ptrEvents{};
-            const keel::usize np = m_session->poll_usb_pointers(ptrEvents.as_mut_ref());
+            const keel::usize np = m_session->poll_pointers(ptrEvents.as_mut_ref());
             for (keel::usize i = 0u; i < np; ++i) {
                 anyEvent = m_input.HandleUsbPointerEvent(ptrEvents[i], ui) || anyEvent;
             }
